@@ -2,6 +2,7 @@
 // user pastes into Google, and (once the web app URL is known) the iPad connect link.
 //   node setup.mjs                 create folders, key, Code.gs, guide
 //   node setup.mjs --url <exec>    also store the Apps Script web app URL
+//   node setup.mjs --scores <dir>  store the score PDF folder
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -20,7 +21,12 @@ if (driveUrl && !/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test
   print({ ok: false, error: "웹 앱 URL 형식이 아닙니다 (https://script.google.com/macros/s/.../exec)" });
   process.exit(2);
 }
-writeJSON(PATHS.config, { driveUrl, driveKey });
+const scoresDir = typeof args.scores === "string" ? args.scores.trim() : cfg.scoresDir || "";
+if (scoresDir && !existsSync(scoresDir)) {
+  print({ ok: false, error: `악보 폴더가 없습니다: ${scoresDir}` });
+  process.exit(2);
+}
+writeJSON(PATHS.config, { ...cfg, driveUrl, driveKey, scoresDir });
 
 if (!existsSync(PATHS.requests)) writeText(PATHS.requests, REQUESTS_TEMPLATE);
 writeText(join(PATHS.setupDir, "Code.gs"), appsScript(driveKey));
@@ -44,7 +50,7 @@ if (driveUrl) {
   ].join("\n"));
 }
 
-print({ ok: true, root: ROOT, driveUrlSet: !!driveUrl, setupDir: PATHS.setupDir, linkFile });
+print({ ok: true, root: ROOT, driveUrlSet: !!driveUrl, scoresDir: scoresDir || null, setupDir: PATHS.setupDir, linkFile });
 
 function appsScript(key) {
   return [

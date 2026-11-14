@@ -6,7 +6,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   WORK, ensureDir, loadLessons, loadState, groupByMonth, lessonLine, outline,
-  readRequests, writeJSON, parseArgs, print,
+  readRequests, writeJSON, loadScores, scoresOutline, parseArgs, print,
 } from "./lib.mjs";
 
 const args = parseArgs(process.argv.slice(2));
@@ -20,6 +20,11 @@ const pending = groupByMonth(lessons.filter(l => !done.has(l.id)));
 ensureDir(WORK);
 const outlineFile = join(WORK, "outline.md");
 writeFileSync(outlineFile, outline(state), "utf8");
+// analyzed score PDFs, so patches can link units to 「악보 이름」
+const scoresFile = join(WORK, "scores.md");
+const scoreIndex = loadScores();
+const unlinked = Object.keys(scoreIndex).filter(k => scoreIndex[k].analysis && !state.units.some(u => (u.scores || []).includes(k)));
+writeFileSync(scoresFile, "# 분석된 악보 (scores 필드에는 「」 안의 이름을 그대로 쓴다)\n\n" + scoresOutline(scoreIndex), "utf8");
 
 if (typeof args.month === "string") {
   const g = pending.find(p => p.month === args.month);
@@ -29,7 +34,7 @@ if (typeof args.month === "string") {
   writeFileSync(lessonsFile,
     `# ${g.month} 반영 대기 레슨 기록 (${g.entries.length}회, 실력 지표 1~5점)\n\n` + g.entries.map(lessonLine).join("\n") + "\n",
     "utf8");
-  print({ ok: true, month: g.month, count: g.entries.length, lessonsFile, outlineFile });
+  print({ ok: true, month: g.month, count: g.entries.length, lessonsFile, outlineFile, scoresFile });
 } else {
   print({
     ok: true,
@@ -38,6 +43,8 @@ if (typeof args.month === "string") {
     incorporated: state.incorporated.length,
     pendingMonths: pending.map(p => ({ month: p.month, count: p.entries.length })),
     requests: readRequests() || null,
+    unlinkedScores: unlinked,
     outlineFile,
+    scoresFile,
   });
 }

@@ -9,7 +9,7 @@ import {
 } from "docx";
 import {
   ROOT, DATA, PATHS, LEVELS, SECTIONS, SKILL_KEYS, asArr, asStr, localDate, ensureDir,
-  readJSON, writeJSON, loadLessons, loadState, groupByMonth, parseArgs, print,
+  readJSON, writeJSON, loadLessons, loadState, groupByMonth, loadScores, scoreLabel, parseArgs, print,
 } from "./lib.mjs";
 
 const args = parseArgs(process.argv.slice(2));
@@ -156,8 +156,9 @@ function curriculumDoc(state, lessons) {
     // new units are named only (their content follows in the level sections);
     // existing units show exactly which items this run added or edited
     const newUnits = state.units.filter(u => u.logId && runIds.has(u.logId));
+    const scoresNew = (u) => !!(u.scoreLogId && runIds.has(u.scoreLogId));
     const enriched = state.units.filter(u =>
-      !newUnits.includes(u) && (isNew(u) || SECTIONS.some(s => asArr(u[s.k]).some(isNew))));
+      !newUnits.includes(u) && (isNew(u) || scoresNew(u) || SECTIONS.some(s => asArr(u[s.k]).some(isNew))));
     if (newUnits.length) {
       children.push(h3("새 단원"));
       newUnits.forEach(u => children.push(bullet([
@@ -171,6 +172,7 @@ function curriculumDoc(state, lessons) {
         children.push(bullet([
           t(`[${u.level}] ${u.title}`, { bold: true }),
           ...(u.editLogId && runIds.has(u.editLogId) ? [t("  목표·템포 등 수정", { color: C.sub })] : []),
+          ...(scoresNew(u) ? [t("  악보 연결", { color: C.sub })] : []),
         ]));
         SECTIONS.forEach(s => asArr(u[s.k]).filter(isNew).forEach(i =>
           children.push(para(t(`${s.label}: ${i.text}`, { size: 19, color: C.sub }), { indent: { left: 720 }, spacing: { after: 20 } }))));
@@ -197,6 +199,18 @@ function curriculumDoc(state, lessons) {
         months.length && `반영 기간: ${months[0]}${months.length > 1 ? ` ~ ${months[months.length - 1]}` : ""}`,
       ].filter(Boolean).join("   |   ");
       if (meta) children.push(para(t(meta, { size: 19, color: C.sub }), { spacing: { after: 60 } }));
+      const sc = asArr(u.scores);
+      if (sc.length) {
+        children.push(h3("사용 악보"));
+        sc.forEach(n => {
+          const info = scoreLabel(scores[n]);
+          children.push(bullet([
+            t(n, { bold: true }),
+            ...(info ? [t(`  ${info}`, { size: 18, color: C.sub })] : []),
+            ...(scores[n]?.file ? [t(`  (${scores[n].file})`, { size: 16, color: C.faint })] : []),
+          ]));
+        });
+      }
       SECTIONS.forEach(s => {
         const list = asArr(u[s.k]);
         if (!list.length) return;
@@ -209,6 +223,35 @@ function curriculumDoc(state, lessons) {
       });
     });
   });
+
+  // score library: every analyzed PDF and the units that use it
+  const scoreNames = Object.keys(scores).filter(k => scores[k].analysis).sort((a, b) => a.localeCompare(b, "ko"));
+  if (scoreNames.length) {
+    children.push(h1("악보 자료", { pageBreakBefore: true }));
+    children.push(small("악보 폴더의 PDF를 분석한 내용입니다. 새 악보를 폴더에 넣으면 다음 정리 때 분석되어 여기에 추가됩니다."));
+    scoreNames.forEach(n => {
+      const a = scores[n].analysis;
+      const used = state.units.filter(u => asArr(u.scores).includes(n)).map(u => `[${u.level}] ${u.title}`);
+      children.push(h3(`${n}${a.unfinished ? " (작성 중)" : ""}`));
+      const rows = [
+        ["템포 · 박자 · 레벨", scoreLabel(scores[n])],
+        ["구성", asArr(a.sections).join(" → ")],
+        ["핵심 기법", asArr(a.techniques).join(", ")],
+        ["요약", a.summary],
+        ["지도 포인트", asArr(a.teachingPoints).join("\n")],
+        ["사용 단원", used.join("\n") || "아직 연결된 단원 없음"],
+      ].filter(([, v]) => asStr(v).trim());
+      const LW = 1800;
+      children.push(new Table({
+        width: { size: CONTENT_W, type: WidthType.DXA },
+        columnWidths: [LW, CONTENT_W - LW],
+        rows: rows.map(([k, v]) => new TableRow({
+          cantSplit: true,
+          children: [cell(k, LW, { bold: true, fill: C.label, color: C.sub, size: 18 }), cell(v, CONTENT_W - LW)],
+        })),
+      }));
+    });
+  }
 
   children.push(h1("보강 이력", { pageBreakBefore: true }));
   if (!state.log.length) children.push(para(t("아직 이력이 없습니다.", { color: C.sub })));
@@ -298,6 +341,7 @@ let lessons;
 try { lessons = loadLessons(); }
 catch (e) { print({ ok: false, error: e.message }); process.exit(2); }
 const state = loadState();
+const scores = loadScores();
 [ROOT, PATHS.lessonLogDir, PATHS.curriculumArchive].forEach(ensureDir);
 
 // archive the previous curriculum only when this run actually changed it

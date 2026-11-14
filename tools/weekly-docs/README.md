@@ -15,6 +15,7 @@ Google Drive; `fetch.mjs` reads them back with a shared key. Outputs and state l
 |---|---|
 | `setup.mjs [--url <exec>]` | folders, connection key, `Code.gs` + setup guide, iPad connect link |
 | `fetch.mjs [--from <json>]` | download the backup (refuses a backup less than half the previous size) |
+| `scores.mjs [--save <name> --json <f>]` | score PDFs in `scoresDir`: list new/changed ones; store Claude's analysis |
 | `prepare.mjs [--month YYYY-MM]` | pending months / teacher requests; writes the month's lessons and the ID outline |
 | `apply.mjs --patch <f> (--month M \| --requests) [--run D]` | merge a patch; removals/edits/moves only with `--requests` |
 | `render.mjs [--run D]` | write both .docx files; archives the previous curriculum when this run changed it |

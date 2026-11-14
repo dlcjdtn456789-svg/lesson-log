@@ -3,23 +3,27 @@
 // with --requests (teacher's written requests), so a month run never deletes anything.
 //   node apply.mjs --patch <file> --month 2026-07 [--run 2026-09-14]
 //   node apply.mjs --patch <file> --requests     [--run 2026-09-14]
+//   node apply.mjs --patch <file> --scores       [--run 2026-09-14]  (newly analyzed score PDFs; add-only)
+// Any addition/new unit may carry "scores": ["악보 이름", ...] to link score PDFs to the unit.
 import { existsSync, copyFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   WORK, PATHS, LEVELS, SECTIONS, REQUESTS_TEMPLATE,
   asArr, asStr, normText, shortId, localDate, readJSON, writeJSON, writeText,
-  ensureDir, loadState, readRequests, parseArgs, print,
+  ensureDir, loadState, readRequests, loadScores, parseArgs, print,
 } from "./lib.mjs";
 
 const args = parseArgs(process.argv.slice(2));
 const run = typeof args.run === "string" ? args.run : localDate();
 const month = typeof args.month === "string" ? args.month : "";
 const requestsMode = args.requests === true;
+const scoresMode = args.scores === true;
 const fail = (error) => { print({ ok: false, error }); process.exit(2); };
 
-if (typeof args.patch !== "string" || (!month && !requestsMode) || (month && requestsMode)) {
-  fail("사용법: apply.mjs --patch <file> (--month YYYY-MM | --requests) [--run YYYY-MM-DD]");
+if (typeof args.patch !== "string" || [!!month, requestsMode, scoresMode].filter(Boolean).length !== 1) {
+  fail("사용법: apply.mjs --patch <file> (--month YYYY-MM | --requests | --scores) [--run YYYY-MM-DD]");
 }
+const kind = month ? "기록 반영" : requestsMode ? "수정 요청" : "악보 반영";
 let patch;
 try { patch = readJSON(args.patch, null); } catch (e) { fail(`patch JSON을 읽을 수 없습니다: ${e.message}`); }
 if (!patch || typeof patch !== "object" || Array.isArray(patch)) fail("patch 파일이 비었거나 JSON 객체가 아닙니다");
@@ -37,7 +41,23 @@ const logId = shortId();
 const warnings = [];
 let units = state.units.map(u => ({ ...u, ...Object.fromEntries(SECTIONS.map(s => [s.k, [...asArr(u[s.k])]])) }));
 const findUnit = (id) => units.find(u => u.id === asStr(id));
-let addedItems = 0, addedUnits = 0, changed = 0;
+let addedItems = 0, addedUnits = 0, changed = 0, linkedScores = 0;
+
+// link score PDFs (by name, as listed in scores.md) to a unit; unknown names are warned and skipped
+const knownScores = new Set(Object.keys(loadScores()));
+const strip = (n) => asStr(n).replace(/[「」]/g, "").trim();
+const linkScores = (u, names) => {
+  const have = new Set(asArr(u.scores));
+  let n = 0;
+  asArr(names).map(strip).filter(Boolean).forEach(name => {
+    if (!knownScores.has(name)) { warnings.push(`분석된 악보 목록에 없는 이름이라 연결하지 않음: ${name}`); return; }
+    if (have.has(name)) return;
+    have.add(name); n++;
+  });
+  if (n) u.scores = [...have];
+  linkedScores += n;
+  return n;
+};
 
 const touch = (u) => {
   u.updatedAt = now;
@@ -99,6 +119,10 @@ if (requestsMode) {
       if (v && v !== u[k]) { u[k] = v; changed++; touch(u); u.editLogId = logId; }
     });
     if (LEVELS.includes(up.level) && up.level !== u.level) { u.level = up.level; changed++; touch(u); u.editLogId = logId; }
+    const drop = new Set(asArr(up.removeScores).map(strip));
+    if (drop.size && asArr(u.scores).some(n => drop.has(n))) {
+      u.scores = u.scores.filter(n => !drop.has(n)); changed++; touch(u); u.editLogId = logId;
+    }
   });
 
   asArr(patch.moves).forEach(mv => {
@@ -123,6 +147,7 @@ asArr(patch.additions).forEach(a => {
   const u = findUnit(a?.unitId);
   if (!u) { warnings.push(`없는 단원 ID라 추가하지 않음: ${a?.unitId}`); return; }
   let c = SECTIONS.reduce((n, s) => n + addTexts(u, s.k, a[s.k]), 0) > 0;
+  if (linkScores(u, a.scores)) { c = true; u.scoreLogId = logId; }
   ["goal", "bpm"].forEach(k => {
     const v = asStr(a[k]).trim();
     if (v && v !== u[k]) { u[k] = v; changed++; c = true; u.editLogId = logId; }
@@ -136,7 +161,9 @@ asArr(patch.newUnits).forEach(n => {
   if (!title) return;
   const same = units.find(u => normText(u.title) === normText(title));
   if (same) {
-    if (SECTIONS.reduce((k, s) => k + addTexts(same, s.k, n[s.k]), 0)) touch(same);
+    const linked = linkScores(same, n.scores);
+    if (linked) same.scoreLogId = logId;
+    if (SECTIONS.reduce((k, s) => k + addTexts(same, s.k, n[s.k]), 0) || linked) touch(same);
     warnings.push(`같은 이름의 단원이 있어 기존 단원에 합침: ${title}`);
     return;
   }
@@ -148,6 +175,7 @@ asArr(patch.newUnits).forEach(n => {
     exercises: [], tips: [], issues: [], homework: [],
   };
   SECTIONS.forEach(s => addTexts(u, s.k, n[s.k]));
+  linkScores(u, n.scores);
   // right after the anchor (keeping patch order for shared anchors), else after the level's last unit
   const anchorId = n.afterUnitId ? (lastAfter[n.afterUnitId] || n.afterUnitId) : "";
   let at = anchorId ? units.findIndex(x => x.id === anchorId) : -1;
@@ -176,10 +204,10 @@ writeJSON(PATHS.state, {
   incorporated: [...new Set([...state.incorporated, ...lessonIds])],
   log: [...state.log, {
     id: logId, run, at: now,
-    kind: month ? "기록 반영" : "수정 요청",
+    kind,
     month: month || null, lessonCount: lessonIds.length,
     summary: asStr(patch.summary).trim(),
-    addedUnits, addedItems, changed,
+    addedUnits, addedItems, changed, linkedScores,
   }],
 });
 
@@ -190,6 +218,6 @@ if (requestsMode) {
 }
 
 print({
-  ok: true, kind: month ? "기록 반영" : "수정 요청", month: month || null, run,
-  addedUnits, addedItems, changed, incorporated: lessonIds.length, warnings,
+  ok: true, kind, month: month || null, run,
+  addedUnits, addedItems, changed, linkedScores, incorporated: lessonIds.length, warnings,
 });

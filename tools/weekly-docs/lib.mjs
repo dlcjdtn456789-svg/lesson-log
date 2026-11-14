@@ -19,6 +19,7 @@ export const PATHS = {
   runLog: join(ROOT, "실행 기록.txt"),
   curriculumDoc: join(ROOT, "강의 커리큘럼.docx"),
   curriculumArchive: join(ROOT, "커리큘럼 이전 버전"),
+  scoresIndex: join(DATA, "악보_분석.json"),
   lessonLogDir: join(ROOT, "레슨일지"),
 };
 
@@ -116,6 +117,27 @@ export const lessonLine = (e) =>
   SKILL_KEYS.map(k => `${k}${e.skills?.[k] ?? "-"}`).join(" ") +
   ` | 내용: ${e.content || "-"}` + (e.homework ? ` | 과제: ${e.homework}` : "") + (e.memo ? ` | 메모: ${e.memo}` : "");
 
+/* ---------- score PDFs ---------- */
+// index: { [scoreName]: { file, mtimeMs, size, analysis } }, scoreName = file name without .pdf
+export const scoreName = (file) => asStr(file).replace(/^.*[\\/]/, "").replace(/\.pdf(\.pdf)?$/i, "").trim();
+export const loadScores = () => readJSON(PATHS.scoresIndex, {});
+
+export function scoreLabel(s) {
+  const a = s?.analysis || {};
+  return [a.tempo, a.timeSignature, a.level].filter(Boolean).join(" · ");
+}
+
+export function scoresOutline(index) {
+  const names = Object.keys(index).filter(k => index[k].analysis).sort();
+  if (!names.length) return "(분석된 악보 없음)\n";
+  return names.map(k => {
+    const a = index[k].analysis;
+    return `- 「${k}」 ${scoreLabel(index[k])}` +
+      (asArr(a.techniques).length ? ` | 기법: ${a.techniques.join(", ")}` : "") +
+      (a.summary ? ` | ${a.summary}` : "");
+  }).join("\n") + "\n";
+}
+
 // current curriculum with unit [id] and item (id) handles the patch can reference
 export function outline(state) {
   if (!state.units.length) return "(아직 비어 있음 — 이번 기록으로 첫 단원들을 만드세요.)\n";
@@ -126,6 +148,7 @@ export function outline(state) {
     lines.push(`■ ${lv}${us.length ? "" : " (단원 없음)"}`);
     us.forEach(u => {
       lines.push(`[${u.id}] ${u.title}` + (u.goal ? ` / 목표: ${u.goal}` : "") + (u.bpm ? ` / 템포: ${u.bpm}` : ""));
+      if (asArr(u.scores).length) lines.push(`    사용 악보: ${u.scores.map(n => `「${n}」`).join(", ")}`);
       SECTIONS.forEach(s => asArr(u[s.k]).forEach(i => lines.push(`    (${i.id}) ${s.label}: ${i.text}`)));
     });
     lines.push("");
