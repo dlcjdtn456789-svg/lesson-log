@@ -144,6 +144,40 @@ function recordCorrections(pairs) {
   return kept;
 }
 
+// Corrections travel inside backups as one extra entry in the lesson array. That keeps
+// every backup a plain array (old app versions, the Drive script and the PC tools accept
+// it unchanged; the PC tools skip it because it has no date or student).
+const OCR_ENTRY_ID = "__ocr_corrections__";
+const isOcrEntry = (x) => x && x.id === OCR_ENTRY_ID;
+function withCorrections(lessons) {
+  const corrections = loadCorrections();
+  return corrections.length
+    ? [...lessons, { id: OCR_ENTRY_ID, kind: "ocr_corrections", updatedAt: new Date().toISOString(), corrections }]
+    : lessons;
+}
+// union with what is already remembered (same from→to keeps the higher count); returns how many were new
+function mergeCorrections(incoming) {
+  const list = loadCorrections();
+  let added = 0;
+  (Array.isArray(incoming) ? incoming : []).forEach(c => {
+    if (!c || !c.from || !c.to) return;
+    const hit = list.find(x => x.from === c.from && x.to === c.to);
+    if (hit) {
+      hit.count = Math.max(hit.count || 1, c.count || 1);
+      if ((c.at || "") > (hit.at || "")) hit.at = c.at;
+    } else { list.push({ field: c.field, from: c.from, to: c.to, count: c.count || 1, at: c.at || "" }); added++; }
+  });
+  lsSet(CORRECTIONS_STORAGE, JSON.stringify(list.sort((a, b) => (b.at || "").localeCompare(a.at || "")).slice(0, 80)));
+  return added;
+}
+
+function restoreMessage(r) {
+  const parts = [];
+  if (r.lessons) parts.push(`기록 ${r.lessons}개`);
+  if (r.corrections) parts.push(`필기 인식 수정 ${r.corrections}개`);
+  return parts.length ? `${parts.join(", ")}를 복원했습니다.` : "새로 추가된 기록이 없습니다 (이미 있는 기록).";
+}
+
 function correctionsFor(original, saved) {
   return CORRECTION_FIELDS.flatMap(f => {
     if (!original || !original[f]) return [];
@@ -250,7 +284,7 @@ async function uploadToDrive(lessons) {
   const { url, key } = getDriveConfig();
   if (!url || !key) return null;
   const at = new Date().toISOString();
-  const body = JSON.stringify({ key, lessons });
+  const body = JSON.stringify({ key, lessons: withCorrections(lessons) });
   const headers = { "content-type": "text/plain;charset=utf-8" };
   let result, resp = null;
   try {
@@ -510,7 +544,7 @@ export default function App() {
   };
 
   /* ---------- backup / restore ---------- */
-  const buildJSON = () => JSON.stringify(lessons, null, 2);
+  const buildJSON = () => JSON.stringify(withCorrections(lessons), null, 2);
   const buildCSV = () => {
     const head = ["날짜","학원","학생","레슨내용","다음과제","메모",...SKILL_KEYS,"레벨","BPM"];
     const rows = lessons.map(l => [
@@ -529,22 +563,28 @@ export default function App() {
     } catch { return false; }
   };
   // returns number added, or -1 on parse error
+  // accepts the app's JSON backup and the Drive file ({ lessons: [...] }).
+  // returns { lessons, corrections } counts added, or -1 when unreadable
   const restoreFromText = (text) => {
     try {
-      const arr = JSON.parse(text);
-      if (!Array.isArray(arr)) return -1;
+      const data = JSON.parse(text);
+      const arr = Array.isArray(data) ? data : Array.isArray(data?.lessons) ? data.lessons : null;
+      if (!arr) return -1;
+      const ocr = arr.find(isOcrEntry);
+      const corrections = ocr ? mergeCorrections(ocr.corrections) : 0;
+      if (corrections) setCorrectionCount(loadCorrections().length);
       const ids = new Set(lessons.map(l => l.id));
-      const add = arr.filter(a => a && a.id && !ids.has(a.id));
+      const add = arr.filter(a => a && a.id && !isOcrEntry(a) && !ids.has(a.id));
       if (add.length) commit([...lessons, ...add]);
-      return add.length;
+      else if (corrections) scheduleDrive(lessons);
+      return { lessons: add.length, corrections };
     } catch { return -1; }
   };
   const importFile = (file) => {
     const r = new FileReader();
     r.onload = () => {
-      const n = restoreFromText(String(r.result));
-      if (n < 0) alert("올바른 백업(JSON) 내용이 아닙니다.");
-      else alert(n === 0 ? "새로 추가된 기록이 없습니다 (이미 있는 기록)." : `${n}개 기록을 복원했습니다.`);
+      const res = restoreFromText(String(r.result));
+      alert(res === -1 ? "올바른 백업(JSON) 내용이 아닙니다." : restoreMessage(res));
     };
     r.readAsText(file);
   };
@@ -661,7 +701,7 @@ export default function App() {
           <SettingsPage onBack={() => setTab("dashboard")}
             lessons={lessons} driveLast={driveLast} onDriveBackup={backupToDrive}
             correctionCount={correctionCount}
-            onResetCorrections={() => { lsSet(CORRECTIONS_STORAGE, ""); setCorrectionCount(0); }} />}
+            onResetCorrections={() => { lsSet(CORRECTIONS_STORAGE, ""); setCorrectionCount(0); scheduleDrive(lessons); }} />}
         {tab === "data" &&
           <DataPage
             jsonText={buildJSON()} csvText={buildCSV()} count={lessons.length}
@@ -706,9 +746,9 @@ function DataPage({ jsonText, csvText, count, onDownload, onRestoreText, onResto
     }
   };
   const doRestore = () => {
-    const n = onRestoreText(pasteVal.trim());
-    if (n < 0) setMsg("붙여넣은 내용이 올바른 백업(JSON)이 아닙니다.");
-    else { setMsg(n === 0 ? "새로 추가된 기록이 없습니다 (이미 있는 기록)." : `${n}개 기록을 복원했습니다.`); setPasteVal(""); }
+    const r = onRestoreText(pasteVal.trim());
+    if (r === -1) setMsg("붙여넣은 내용이 올바른 백업(JSON)이 아닙니다.");
+    else { setMsg(restoreMessage(r)); setPasteVal(""); }
   };
 
   return (
@@ -1755,6 +1795,7 @@ function SettingsPage({ onBack, lessons, driveLast, onDriveBackup, correctionCou
           <p className="text-sm text-slate-500 mt-1">
             사진·필기를 읽을 때 강사님 기록의 학생 이름, 자주 쓰는 표현, 예전에 고친 내용을 AI에게 함께 알려 줍니다.
             AI가 읽은 내용을 저장 전에 고치면 그 차이를 기억해서, 쓸수록 같은 실수가 줄어듭니다.
+            기억한 수정은 구글 드라이브 백업과 '백업·복원' 파일에 함께 들어가서, 다른 기기에서 복원하면 그대로 이어집니다.
           </p>
         </div>
         <div className="grid grid-cols-3 gap-2 text-center">
