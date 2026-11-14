@@ -302,7 +302,12 @@ export default function App() {
     () => [...new Set(lessons.map(l => l.academy).filter(Boolean))], [lessons]);
 
   /* ---------- add / edit ---------- */
-  const startAdd = () => { setEditing(emptyEntry()); setTab("form"); };
+  const startAdd = () => {
+    if (tab === "batch" && batch.length &&
+        !confirm("작성 중인 단체 기록이 사라집니다. 새 레슨을 추가할까요?")) return;
+    setBatch([]); setNoteImage(null);
+    setEditing(emptyEntry()); setTab("form");
+  };
   const startEdit = (e) => { setEditing({ ...e, skills: { ...e.skills } }); setTab("form"); };
   const saveEntry = () => {
     if (!editing.student.trim()) { alert("학생 이름을 입력하세요."); return; }
@@ -321,6 +326,13 @@ export default function App() {
   const [parsing, setParsing] = useState(false);
   const [parseErr, setParseErr] = useState("");
   const [batch, setBatch] = useState([]);
+  // the note (handwriting or photo) last sent for reading; stays visible while the
+  // group review is filled in, since the drawing pad itself is gone on that screen
+  const [noteImage, setNoteImageState] = useState(null);
+  const setNoteImage = (url) => setNoteImageState(prev => {
+    if (prev && prev.startsWith("blob:") && prev !== url) URL.revokeObjectURL(prev);
+    return url;
+  });
 
   const clamp = (n) => { const v = Number(n); return v >= 1 && v <= 5 ? v : 3; };
 
@@ -342,6 +354,7 @@ export default function App() {
 
   const applyParse = async (src, failMsg) => {
     setParsing(true); setParseErr("");
+    setNoteImage(src && src.base64 ? `data:${src.mediaType || "image/png"};base64,${src.base64}` : URL.createObjectURL(src));
     try {
       const arr = await parseImage(src);
       if (arr.length > 1) {
@@ -386,7 +399,13 @@ export default function App() {
     const valid = batch.filter(b => b.student.trim() && b.date);
     if (!valid.length) { alert("저장할 항목이 없습니다. 학생 이름과 날짜를 확인하세요."); return; }
     commit([...lessons, ...valid]);
-    setBatch([]); setTab("list");
+    setBatch([]); setNoteImage(null); setTab("list");
+  };
+  // the note had more students than were recognized: turn the single form into a group review
+  const formToBatch = () => {
+    setBatch([editing, { ...emptyEntry(), date: editing.date, academy: editing.academy }]);
+    setEditing(null);
+    setTab("batch");
   };
 
   /* ---------- backup / restore ---------- */
@@ -523,13 +542,18 @@ export default function App() {
             onBack={() => setSelStudent(null)} onEdit={startEdit} onDelete={removeEntry} />}
         {tab === "report" && lessons.length > 0 &&
           <MonthlyReport lessons={lessons} students={students} />}
-        {tab === "batch" && batch.length > 0 &&
-          <BatchReview batch={batch} setBatch={setBatch} onSaveAll={saveBatch}
-            onCancel={() => { setBatch([]); setTab("list"); }}
+        {tab === "batch" &&
+          <BatchReview batch={batch} setBatch={setBatch} onSaveAll={saveBatch} noteImage={noteImage}
+            onCancel={() => {
+              if (!confirm("단체 기록을 취소할까요? 입력한 내용과 필기 원본이 사라집니다.")) return;
+              setBatch([]); setNoteImage(null); setTab("list");
+            }}
             academies={academies} students={students} />}
         {tab === "form" && editing &&
           <EntryForm editing={editing} setEditing={setEditing} onSave={saveEntry}
-            onCancel={() => { setEditing(null); setTab("list"); }}
+            onToBatch={lessons.some(l => l.id === editing.id) ? null : formToBatch}
+            onNoteSnapshot={setNoteImage}
+            onCancel={() => { setEditing(null); setNoteImage(null); setTab("list"); }}
             onImage={onImage} onDrawing={onDrawing} parsing={parsing} parseErr={parseErr}
             academies={academies} students={students} />}
         {tab === "settings" &&
@@ -1027,8 +1051,9 @@ function StudentDetail({ s, onBack, onEdit, onDelete }) {
 }
 
 /* ================= Batch review (multi-student photo) ================= */
-function BatchReview({ batch, setBatch, onSaveAll, onCancel, academies, students }) {
+function BatchReview({ batch, setBatch, onSaveAll, onCancel, noteImage, academies, students }) {
   const [openId, setOpenId] = useState(null);
+  const [noteSize, setNoteSize] = useState("normal"); // small | normal | large
   const inp = "border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-400";
   const studentNames = [...new Set(students.map(s => s.student))];
   const upd = (id, k, v) => setBatch(batch.map(b => b.id === id ? { ...b, [k]: v } : b));
@@ -1040,6 +1065,17 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, academies, students
     academy: batch.find(b => b.academy)?.academy || "",
   };
   const updAll = (k, v) => setBatch(batch.map(b => ({ ...b, [k]: v })));
+  const addStudent = () => {
+    const n = { ...emptyEntry(), date: shared.date || new Date().toISOString().slice(0, 10), academy: shared.academy };
+    setBatch([...batch, n]);
+    setOpenId(n.id);
+    setTimeout(() => {
+      const el = document.getElementById("batch-" + n.id);
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+      el?.querySelector("input")?.focus();
+    }, 50);
+  };
+  const noteH = { small: "18vh", normal: "34vh", large: "60vh" }[noteSize];
   useEffect(() => {
     if (batch.some(b => b.date !== shared.date || b.academy !== shared.academy)) {
       setBatch(batch.map(b => ({ ...b, date: shared.date, academy: shared.academy })));
@@ -1051,9 +1087,26 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, academies, students
       <button onClick={onCancel} className="text-sm text-slate-500 flex items-center gap-1 hover:text-slate-800">
         <ChevronLeft size={16} /> 취소
       </button>
+      {noteImage && (
+        <div className={card + " p-3 sticky top-[72px] z-10"}>
+          <div className="flex items-center gap-2 mb-2">
+            <PenLine size={14} className="text-amber-600" />
+            <span className="text-xs font-semibold text-slate-600 mr-auto">필기 원본 — 보면서 빠진 학생을 추가하세요</span>
+            {[["small", "작게"], ["normal", "보통"], ["large", "크게"]].map(([k, label]) => (
+              <button key={k} onClick={() => setNoteSize(k)}
+                className={"text-xs px-2.5 py-1 rounded-md " + (noteSize === k ? "bg-slate-900 text-white" : "text-slate-500 border border-slate-200")}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="overflow-auto rounded-lg border border-slate-200 bg-white" style={{ maxHeight: noteH }}>
+            <img src={noteImage} alt="필기 원본" className="w-full block" draggable={false} />
+          </div>
+        </div>
+      )}
       <div className={card + " p-5 bg-amber-50/50 border-amber-200"}>
-        <div className="font-semibold text-slate-800">여러 학생이 감지됐습니다 — {batch.length}명</div>
-        <p className="text-sm text-slate-500 mt-1">날짜와 학원은 아래에서 한 번만 정하면 모두에게 적용됩니다. 각 학생을 확인·수정한 뒤 한 번에 저장하세요.</p>
+        <div className="font-semibold text-slate-800">단체 레슨 — {batch.length}명</div>
+        <p className="text-sm text-slate-500 mt-1">날짜와 학원은 아래에서 한 번만 정하면 모두에게 적용됩니다. 인식되지 않은 학생은 맨 아래 "학생 추가"로 넣고, 각 학생을 확인·수정한 뒤 한 번에 저장하세요.</p>
         <div className="grid grid-cols-2 gap-2 mt-3">
           <label className="block">
             <div className="text-xs font-medium text-slate-500 mb-1">날짜 (공통)</div>
@@ -1068,7 +1121,7 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, academies, students
       </div>
 
       {batch.map((b, idx) => (
-        <div key={b.id} className={card + " p-4"}>
+        <div key={b.id} id={"batch-" + b.id} className={card + " p-4"}>
           <div className="flex items-center gap-2 mb-3">
             <span className="w-6 h-6 rounded-full bg-slate-900 text-white text-xs grid place-items-center shrink-0">{idx + 1}</span>
             <input className={inp + " flex-1 font-medium"} list="bnames" value={b.student}
@@ -1111,9 +1164,15 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, academies, students
         </div>
       ))}
 
+      <button onClick={addStudent}
+        className="w-full rounded-2xl border-2 border-dashed border-slate-300 py-3 text-sm text-slate-600 hover:border-amber-400 flex items-center justify-center gap-1.5">
+        <PlusCircle size={16} /> 학생 추가
+      </button>
+
       <div className="flex gap-2 justify-end sticky bottom-3">
         <button onClick={onCancel} className="px-4 py-2.5 rounded-lg border border-slate-300 bg-white text-sm">취소</button>
-        <button onClick={onSaveAll} className="px-5 py-2.5 rounded-lg bg-amber-500 text-slate-900 font-semibold text-sm flex items-center gap-1.5 shadow-lg">
+        <button onClick={onSaveAll} disabled={!batch.length}
+          className="px-5 py-2.5 rounded-lg bg-amber-500 text-slate-900 font-semibold text-sm flex items-center gap-1.5 shadow-lg disabled:opacity-40">
           <Save size={16} /> {batch.length}명 모두 저장
         </button>
       </div>
@@ -1170,7 +1229,7 @@ function PrevLessons({ entries, compact = false }) {
 }
 
 /* ================= Entry form ================= */
-function EntryForm({ editing, setEditing, onSave, onCancel, onImage, onDrawing, parsing, parseErr, academies, students }) {
+function EntryForm({ editing, setEditing, onSave, onCancel, onToBatch, onNoteSnapshot, onImage, onDrawing, parsing, parseErr, academies, students }) {
   const set = (k, v) => setEditing({ ...editing, [k]: v });
   const setSkill = (k, v) => setEditing({ ...editing, skills: { ...editing.skills, [k]: Number(v) } });
   const inp = "w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-amber-400";
@@ -1214,7 +1273,7 @@ function EntryForm({ editing, setEditing, onSave, onCancel, onImage, onDrawing, 
               onChange={e => { onImage(e.target.files[0]); e.target.value = ""; }} />
           </div>
         ) : (
-          <DrawPad onRead={onDrawing} parsing={parsing} />
+          <DrawPad onRead={onDrawing} onSnapshot={onNoteSnapshot} parsing={parsing} />
         )}
         {parseErr && <div className="text-xs text-rose-600 mt-2">{parseErr}</div>}
       </div>
@@ -1264,7 +1323,13 @@ function EntryForm({ editing, setEditing, onSave, onCancel, onImage, onDrawing, 
         </div>
       </div>
 
-      <div className="flex gap-2 justify-end">
+      <div className="flex gap-2 justify-end flex-wrap">
+        {onToBatch && (
+          <button onClick={onToBatch}
+            className="mr-auto px-4 py-2.5 rounded-lg border border-slate-300 text-sm text-slate-600 flex items-center gap-1.5">
+            <Users size={15} /> 학생 추가 (단체 레슨)
+          </button>
+        )}
         <button onClick={onCancel} className="px-4 py-2.5 rounded-lg border border-slate-300 text-sm">취소</button>
         <button onClick={onSave} className="px-5 py-2.5 rounded-lg bg-amber-500 text-slate-900 font-semibold text-sm flex items-center gap-1.5">
           <Save size={16} /> 저장
@@ -1284,7 +1349,22 @@ const LOGICAL_H = 2000;
 const PAD_H = 460;       // inline viewport height
 const NOSEL = { WebkitUserSelect: "none", userSelect: "none", WebkitTouchCallout: "none" };
 
-function DrawPad({ onRead, parsing }) {
+// PNG data URL of the written area only (blank bottom trimmed -> better AI reading)
+function exportPng(c, maxY) {
+  const scale = c.width / LOGICAL_W; // backing px per logical px
+  const cropH = Math.round(Math.min(LOGICAL_H, Math.max(400, maxY + 60)) * scale);
+  const t = document.createElement("canvas");
+  t.width = c.width; t.height = cropH;
+  const tc = t.getContext("2d");
+  tc.fillStyle = "#ffffff"; tc.fillRect(0, 0, t.width, t.height);
+  tc.drawImage(c, 0, 0, c.width, cropH, 0, 0, t.width, cropH);
+  return t.toDataURL("image/png");
+}
+
+// onSnapshot receives the handwriting when the pad goes away, so it can stay visible elsewhere
+function DrawPad({ onRead, onSnapshot, parsing }) {
+  const snapRef = useRef(onSnapshot);
+  snapRef.current = onSnapshot;
   const cvs = useRef(null);
   const wrapRef = useRef(null);      // clip/pan container (both modes)
   const drawing = useRef(false);
@@ -1415,6 +1495,7 @@ function DrawPad({ onRead, parsing }) {
       c.removeEventListener("touchmove", tMove);
       c.removeEventListener("touchend", tEnd);
       c.removeEventListener("touchcancel", tEnd);
+      if (dirtyRef.current && snapRef.current) snapRef.current(exportPng(c, maxYRef.current));
     };
   }, []);
 
@@ -1433,17 +1514,7 @@ function DrawPad({ onRead, parsing }) {
   };
 
   // export cropped to the written area (blank bottom trimmed -> better AI reading)
-  const read = () => {
-    const c = cvs.current;
-    const scale = c.width / LOGICAL_W; // backing px per logical px
-    const cropH = Math.round(Math.min(LOGICAL_H, Math.max(400, maxYRef.current + 60)) * scale);
-    const t = document.createElement("canvas");
-    t.width = c.width; t.height = cropH;
-    const tc = t.getContext("2d");
-    tc.fillStyle = "#ffffff"; tc.fillRect(0, 0, t.width, t.height);
-    tc.drawImage(c, 0, 0, c.width, cropH, 0, 0, t.width, cropH);
-    onRead(t.toDataURL("image/png").split(",")[1]);
-  };
+  const read = () => onRead(exportPng(cvs.current, maxYRef.current).split(",")[1]);
 
   const toolBtn = (t, icon, label) => (
     <button onClick={() => setTool(t)} draggable={false} style={NOSEL}
