@@ -104,8 +104,95 @@ async function callAnthropic(messages, maxTokens) {
   return resp.json();
 }
 
+/* ---------- recognition hints: what this teacher's own records say ---------- */
+// The model does not learn from use, so each read is sent the teacher's student names,
+// frequent terms, and past corrections (AI reading -> what the teacher saved).
+const CORRECTIONS_STORAGE = "lesson_ocr_corrections";
+const CORRECTION_FIELDS = ["student", "academy", "content", "homework", "memo"];
+
+function loadCorrections() {
+  try { const a = JSON.parse(lsGet(CORRECTIONS_STORAGE) || "[]"); return Array.isArray(a) ? a : []; } catch { return []; }
+}
+
+// smallest differing word span between what the AI read and what was saved
+function diffSpan(a, b) {
+  const x = String(a || "").trim().split(/\s+/).filter(Boolean);
+  const y = String(b || "").trim().split(/\s+/).filter(Boolean);
+  if (!x.length || !y.length) return null;
+  let i = 0;
+  while (i < x.length && i < y.length && x[i] === y[i]) i++;
+  let j = 0;
+  while (j < x.length - i && j < y.length - i && x[x.length - 1 - j] === y[y.length - 1 - j]) j++;
+  const from = x.slice(i, x.length - j).join(" "), to = y.slice(i, y.length - j).join(" ");
+  if (!from || !to || from === to) return null;
+  // whole-field rewrites are edits, not misreadings
+  if (from.length > 30 || to.length > 30) return null;
+  return { from, to };
+}
+
+// record AI-read vs saved differences; returns the updated list (most recent first, capped)
+function recordCorrections(pairs) {
+  if (!pairs.length) return loadCorrections();
+  const list = loadCorrections();
+  pairs.forEach(p => {
+    const hit = list.find(c => c.from === p.from && c.to === p.to);
+    if (hit) { hit.count = (hit.count || 1) + 1; hit.at = new Date().toISOString(); }
+    else list.push({ ...p, count: 1, at: new Date().toISOString() });
+  });
+  const kept = list.sort((a, b) => (b.at || "").localeCompare(a.at || "")).slice(0, 80);
+  lsSet(CORRECTIONS_STORAGE, JSON.stringify(kept));
+  return kept;
+}
+
+function correctionsFor(original, saved) {
+  return CORRECTION_FIELDS.flatMap(f => {
+    if (!original || !original[f]) return [];
+    const d = f === "student" || f === "academy"
+      ? (String(original[f]).trim() !== String(saved[f] || "").trim() && String(saved[f] || "").trim()
+          ? { from: String(original[f]).trim(), to: String(saved[f]).trim() } : null)
+      : diffSpan(original[f], saved[f]);
+    return d ? [{ field: f, ...d }] : [];
+  });
+}
+
+function buildHints(lessons) {
+  const byName = {};
+  lessons.forEach(l => {
+    const n = (l.student || "").trim();
+    if (!n) return;
+    (byName[n] ||= { n: 0, academies: new Set(), last: "" });
+    byName[n].n++;
+    if (l.academy) byName[n].academies.add(l.academy);
+    if (l.date > byName[n].last) byName[n].last = l.date;
+  });
+  const students = Object.entries(byName)
+    .sort((a, b) => b[1].last.localeCompare(a[1].last))
+    .slice(0, 150)
+    .map(([n, v]) => v.academies.size ? `${n}(${[...v.academies].join("/")})` : n);
+  const academies = [...new Set(lessons.map(l => l.academy).filter(Boolean))];
+  // recurring phrases from what was actually written in lessons
+  const freq = {};
+  lessons.forEach(l => [l.content, l.homework].forEach(t =>
+    String(t || "").split(/[\/,·\n]|\s{2,}/).map(s => s.trim()).filter(s => s.length >= 2 && s.length <= 24)
+      .forEach(s => { freq[s] = (freq[s] || 0) + 1; })));
+  const terms = Object.entries(freq).filter(([, c]) => c >= 2).sort((a, b) => b[1] - a[1]).slice(0, 60).map(([s]) => s);
+  const corrections = loadCorrections().sort((a, b) => (b.count || 1) - (a.count || 1)).slice(0, 40);
+  return { students, academies, terms, corrections };
+}
+
+function hintsText(h) {
+  if (!h) return "";
+  const parts = [];
+  if (h.students.length) parts.push(`- 이 강사의 학생(학원): ${h.students.join(", ")}\n  노트의 이름이 이 중 하나와 비슷하게 보이면 목록의 표기를 그대로 쓰세요. 처음 오는 학생일 수도 있으니, 확실히 다르면 억지로 맞추지 마세요.`);
+  if (h.academies.length) parts.push(`- 학원 이름: ${h.academies.join(", ")}`);
+  if (h.terms.length) parts.push(`- 이 강사가 자주 쓰는 용어·곡·과제 표현: ${h.terms.join(" | ")}\n  흘려 쓴 글씨가 이 표현과 비슷하면 이 표기를 우선하세요.`);
+  if (h.corrections.length) parts.push(`- 예전에 잘못 읽었다가 강사가 고친 표현 (잘못 읽은 것 → 올바른 것):\n` +
+    h.corrections.map(c => `  "${c.from}" → "${c.to}"`).join("\n") + `\n  같은 글씨가 보이면 오른쪽처럼 읽으세요.`);
+  return parts.length ? `\n\n참고 정보 (이 강사의 지난 기록에서 모은 것):\n${parts.join("\n")}` : "";
+}
+
 // src is either a File, or { base64, mediaType } (from the drawing canvas)
-async function parseImage(src) {
+async function parseImage(src, hints) {
   let base64, mediaType;
   if (src && src.base64) {
     base64 = src.base64; mediaType = src.mediaType || "image/png";
@@ -135,7 +222,7 @@ async function parseImage(src) {
 "level": "초급 또는 중급 또는 고급 중 하나",
 "bpm": 숫자 또는 null
 }
-실력을 추정하기 어려우면 3으로 두세요. 여러 학생이 같은 학원/날짜를 공유하면 각 객체에 같은 값을 넣으세요.` },
+실력을 추정하기 어려우면 3으로 두세요. 여러 학생이 같은 학원/날짜를 공유하면 각 객체에 같은 값을 넣으세요.${hintsText(hints)}` },
     ],
   }], 1200);
   const text = data.content.filter(c => c.type === "text").map(c => c.text).join("\n")
@@ -309,9 +396,18 @@ export default function App() {
     setEditing(emptyEntry()); setTab("form");
   };
   const startEdit = (e) => { setEditing({ ...e, skills: { ...e.skills } }); setTab("form"); };
+  // what the AI read for each entry (by id), to learn from the teacher's fixes on save
+  const aiRead = useRef({});
+  const [correctionCount, setCorrectionCount] = useState(() => loadCorrections().length);
+  const learnFrom = (saved) => {
+    const pairs = saved.flatMap(s => correctionsFor(aiRead.current[s.id], s));
+    saved.forEach(s => { delete aiRead.current[s.id]; });
+    if (pairs.length) setCorrectionCount(recordCorrections(pairs).length);
+  };
   const saveEntry = () => {
     if (!editing.student.trim()) { alert("학생 이름을 입력하세요."); return; }
     if (!editing.date) { alert("날짜를 입력하세요."); return; }
+    learnFrom([editing]);
     const exists = lessons.some(l => l.id === editing.id);
     const next = exists ? lessons.map(l => l.id === editing.id ? editing : l)
                         : [...lessons, editing];
@@ -356,13 +452,17 @@ export default function App() {
     setParsing(true); setParseErr("");
     setNoteImage(src && src.base64 ? `data:${src.mediaType || "image/png"};base64,${src.base64}` : URL.createObjectURL(src));
     try {
-      const arr = await parseImage(src);
+      const arr = await parseImage(src, buildHints(lessons));
+      const original = (p) => Object.fromEntries(CORRECTION_FIELDS.map(f => [f, String(p?.[f] ?? "").trim()]));
       if (arr.length > 1) {
-        setBatch(arr.map(normalize));
+        const entries = arr.map(normalize);
+        entries.forEach((e, i) => { aiRead.current[e.id] = original(arr[i]); });
+        setBatch(entries);
         setEditing(null);
         setTab("batch");
       } else {
         const p = arr[0] || {};
+        aiRead.current[editing.id] = original(p);
         setEditing(cur => ({
           ...cur,
           date: p.date || cur.date,
@@ -398,6 +498,7 @@ export default function App() {
   const saveBatch = () => {
     const valid = batch.filter(b => b.student.trim() && b.date);
     if (!valid.length) { alert("저장할 항목이 없습니다. 학생 이름과 날짜를 확인하세요."); return; }
+    learnFrom(valid);
     commit([...lessons, ...valid]);
     setBatch([]); setNoteImage(null); setTab("list");
   };
@@ -558,7 +659,9 @@ export default function App() {
             academies={academies} students={students} />}
         {tab === "settings" &&
           <SettingsPage onBack={() => setTab("dashboard")}
-            lessons={lessons} driveLast={driveLast} onDriveBackup={backupToDrive} />}
+            lessons={lessons} driveLast={driveLast} onDriveBackup={backupToDrive}
+            correctionCount={correctionCount}
+            onResetCorrections={() => { lsSet(CORRECTIONS_STORAGE, ""); setCorrectionCount(0); }} />}
         {tab === "data" &&
           <DataPage
             jsonText={buildJSON()} csvText={buildCSV()} count={lessons.length}
@@ -1574,7 +1677,9 @@ function Field({ label, children }) {
 }
 
 /* ================= Settings (API key) ================= */
-function SettingsPage({ onBack, lessons, driveLast, onDriveBackup }) {
+function SettingsPage({ onBack, lessons, driveLast, onDriveBackup, correctionCount, onResetCorrections }) {
+  const [showFixes, setShowFixes] = useState(false);
+  const hints = useMemo(() => buildHints(lessons), [lessons, correctionCount]);
   const [key, setKey] = useState(getApiKey());
   const [model, setModel] = useState(getModel());
   const [saved, setSaved] = useState(false);
@@ -1643,6 +1748,37 @@ function SettingsPage({ onBack, lessons, driveLast, onDriveBackup }) {
           콘솔에서 키 발급 <ExternalLink size={13} />
         </a>
         <p className="text-xs text-slate-400 pt-1">주의: 개인용 기기에서만 사용하세요. 키를 넣은 앱을 남과 공유하면 키가 노출될 수 있습니다.</p>
+      </div>
+      <div className={card + " p-6 space-y-3"}>
+        <div>
+          <div className="font-semibold text-slate-800 flex items-center gap-1.5"><Sparkles size={17} /> 필기 인식 학습</div>
+          <p className="text-sm text-slate-500 mt-1">
+            사진·필기를 읽을 때 강사님 기록의 학생 이름, 자주 쓰는 표현, 예전에 고친 내용을 AI에게 함께 알려 줍니다.
+            AI가 읽은 내용을 저장 전에 고치면 그 차이를 기억해서, 쓸수록 같은 실수가 줄어듭니다.
+          </p>
+        </div>
+        <div className="grid grid-cols-3 gap-2 text-center">
+          <div className="rounded-lg bg-slate-50 p-2"><div className="text-xs text-slate-500">학생 이름</div><div className="font-bold tabular-nums">{hints.students.length}</div></div>
+          <div className="rounded-lg bg-slate-50 p-2"><div className="text-xs text-slate-500">자주 쓰는 표현</div><div className="font-bold tabular-nums">{hints.terms.length}</div></div>
+          <div className="rounded-lg bg-slate-50 p-2"><div className="text-xs text-slate-500">기억한 수정</div><div className="font-bold tabular-nums">{correctionCount}</div></div>
+        </div>
+        {correctionCount > 0 && (
+          <div className="flex items-center gap-3 flex-wrap">
+            <button onClick={() => setShowFixes(s => !s)} className="text-sm text-slate-600 underline">
+              {showFixes ? "접기" : "기억한 수정 보기"}
+            </button>
+            <button onClick={() => { if (confirm("기억한 수정 내용을 모두 지울까요?")) onResetCorrections(); }}
+              className="text-sm text-rose-600 ml-auto">초기화</button>
+          </div>
+        )}
+        {showFixes && (
+          <ul className="text-sm text-slate-600 space-y-1 max-h-60 overflow-auto bg-slate-50 rounded-lg p-3">
+            {loadCorrections().map((c, i) => (
+              <li key={i}><span className="line-through text-slate-400">{c.from}</span> → <b className="font-medium">{c.to}</b>
+                {c.count > 1 && <span className="text-xs text-slate-400"> ×{c.count}</span>}</li>
+            ))}
+          </ul>
+        )}
       </div>
       <div className={card + " p-6 space-y-4"}>
         <div>
