@@ -1034,6 +1034,17 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, academies, students
   const upd = (id, k, v) => setBatch(batch.map(b => b.id === id ? { ...b, [k]: v } : b));
   const updSkill = (id, k, v) => setBatch(batch.map(b => b.id === id ? { ...b, skills: { ...b.skills, [k]: Number(v) } } : b));
   const remove = (id) => setBatch(batch.filter(b => b.id !== id));
+  // a group lesson shares one date and one place: entered once, applied to everyone
+  const shared = {
+    date: batch.find(b => b.date)?.date || "",
+    academy: batch.find(b => b.academy)?.academy || "",
+  };
+  const updAll = (k, v) => setBatch(batch.map(b => ({ ...b, [k]: v })));
+  useEffect(() => {
+    if (batch.some(b => b.date !== shared.date || b.academy !== shared.academy)) {
+      setBatch(batch.map(b => ({ ...b, date: shared.date, academy: shared.academy })));
+    }
+  }, []);
 
   return (
     <div className="max-w-3xl mx-auto space-y-4">
@@ -1042,7 +1053,18 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, academies, students
       </button>
       <div className={card + " p-5 bg-amber-50/50 border-amber-200"}>
         <div className="font-semibold text-slate-800">여러 학생이 감지됐습니다 — {batch.length}명</div>
-        <p className="text-sm text-slate-500 mt-1">각 항목을 확인·수정한 뒤 한 번에 저장하세요. 필요 없는 항목은 삭제할 수 있습니다.</p>
+        <p className="text-sm text-slate-500 mt-1">날짜와 학원은 아래에서 한 번만 정하면 모두에게 적용됩니다. 각 학생을 확인·수정한 뒤 한 번에 저장하세요.</p>
+        <div className="grid grid-cols-2 gap-2 mt-3">
+          <label className="block">
+            <div className="text-xs font-medium text-slate-500 mb-1">날짜 (공통)</div>
+            <input type="date" className={inp + " w-full bg-white"} value={shared.date} onChange={e => updAll("date", e.target.value)} />
+          </label>
+          <label className="block">
+            <div className="text-xs font-medium text-slate-500 mb-1">학원 (공통)</div>
+            <input className={inp + " w-full bg-white"} list="bacs" value={shared.academy} onChange={e => updAll("academy", e.target.value)} placeholder="학원" />
+            <datalist id="bacs">{academies.map(a => <option key={a} value={a} />)}</datalist>
+          </label>
+        </div>
       </div>
 
       {batch.map((b, idx) => (
@@ -1054,10 +1076,7 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, academies, students
             <datalist id="bnames">{studentNames.map(s => <option key={s} value={s} />)}</datalist>
             <button onClick={() => remove(b.id)} className="p-1.5 text-slate-400 hover:text-rose-600 shrink-0"><Trash2 size={16} /></button>
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-2">
-            <input type="date" className={inp} value={b.date} onChange={e => upd(b.id, "date", e.target.value)} />
-            <input className={inp} list="bacs" value={b.academy} onChange={e => upd(b.id, "academy", e.target.value)} placeholder="학원" />
-            <datalist id="bacs">{academies.map(a => <option key={a} value={a} />)}</datalist>
+          <div className="grid grid-cols-2 gap-2 mb-2">
             <select className={inp} value={b.level} onChange={e => upd(b.id, "level", e.target.value)}>
               {LEVELS.map(l => <option key={l}>{l}</option>)}
             </select>
@@ -1065,6 +1084,7 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, academies, students
           </div>
           <textarea className={inp + " w-full"} rows={2} value={b.content}
             onChange={e => upd(b.id, "content", e.target.value)} placeholder="레슨 내용" />
+          <PrevLessons compact entries={priorLessons(students, b.student, b.academy, b.id)} />
 
           <button onClick={() => setOpenId(openId === b.id ? null : b.id)}
             className="text-xs text-slate-500 mt-2 hover:text-slate-800">
@@ -1097,6 +1117,54 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, academies, students
           <Save size={16} /> {batch.length}명 모두 저장
         </button>
       </div>
+    </div>
+  );
+}
+
+/* ================= Previous lessons of a student ================= */
+// entries of the student with this name (same academy first if several share the name)
+function priorLessons(students, name, academy, excludeId) {
+  const n = (name || "").trim();
+  if (!n) return [];
+  const matches = students.filter(s => s.student === n);
+  const pick = matches.find(s => s.academy === academy) || matches[0];
+  return pick ? pick.entries.filter(e => e.id !== excludeId).slice().reverse() : [];
+}
+
+function PrevLessons({ entries, compact = false }) {
+  const [more, setMore] = useState(false);
+  if (!entries.length) return null;
+  if (compact) {
+    const e = entries[0];
+    return (
+      <div className="text-xs text-slate-500 bg-slate-50 rounded-lg px-2.5 py-1.5 mt-2">
+        <span className="font-medium text-slate-600">지난 레슨 {e.date.slice(5)}</span>
+        {e.bpm ? ` · ♩=${e.bpm}` : ""} · {e.content || "-"}
+        {e.homework && <span className="text-teal-700"> · 과제: {e.homework}</span>}
+      </div>
+    );
+  }
+  const shown = more ? entries.slice(0, 10) : entries.slice(0, 3);
+  return (
+    <div className="rounded-xl border border-teal-200 bg-teal-50/50 p-3">
+      <div className="text-xs font-semibold text-teal-800 mb-2">이전 레슨 (총 {entries.length}회)</div>
+      <div className="space-y-2">
+        {shown.map(e => (
+          <div key={e.id} className="border-l-2 border-teal-300 pl-2.5">
+            <div className="text-xs text-slate-500 tabular-nums">
+              {e.date}{e.level ? ` · ${e.level}` : ""}{e.bpm ? ` · ♩=${e.bpm}` : ""}
+            </div>
+            <div className="text-sm text-slate-700">{e.content || "-"}</div>
+            {e.homework && <div className="text-xs text-teal-700">과제 · {e.homework}</div>}
+            {e.memo && <div className="text-xs text-slate-500">메모 · {e.memo}</div>}
+          </div>
+        ))}
+      </div>
+      {entries.length > 3 && (
+        <button onClick={() => setMore(m => !m)} className="text-xs text-teal-700 mt-2 hover:underline">
+          {more ? "접기" : `더 보기 (최근 ${Math.min(10, entries.length)}회)`}
+        </button>
+      )}
     </div>
   );
 }
@@ -1168,6 +1236,7 @@ function EntryForm({ editing, setEditing, onSave, onCancel, onImage, onDrawing, 
             <datalist id="sts">{studentNames.map(s => <option key={s} value={s} />)}</datalist>
           </Field>
         </div>
+        <PrevLessons entries={priorLessons(students, editing.student, editing.academy, editing.id)} />
         <Field label="레슨 내용">
           <textarea className={inp} rows={3} value={editing.content} onChange={e => set("content", e.target.value)} placeholder="곡 / 패턴 / 루디먼트 등" />
         </Field>
@@ -1265,9 +1334,13 @@ function DrawPad({ onRead, parsing }) {
     ictx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ictx.fillStyle = "#ffffff"; ictx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
 
+    // fingers never draw (palm/finger marks); only Apple Pencil (or a mouse on desktop)
+    const penId = { current: null };
     const down = (e) => {
-      if (e.pointerType === "touch" && panning.current) return;
-      e.preventDefault(); drawing.current = true;
+      e.preventDefault();
+      if (e.pointerType === "touch" || penId.current != null) return;
+      penId.current = e.pointerId;
+      drawing.current = true;
       try { c.setPointerCapture(e.pointerId); } catch {}
       setupCtx();
       const ctx = c.getContext("2d"); const p = pos(e);
@@ -1275,7 +1348,7 @@ function DrawPad({ onRead, parsing }) {
       ctx.beginPath(); ctx.moveTo(p.x, p.y);
     };
     const move = (e) => {
-      if (!drawing.current || panning.current) return;
+      if (!drawing.current || e.pointerId !== penId.current) return;
       e.preventDefault();
       const ctx = c.getContext("2d");
       // coalesced events = every intermediate pencil sample -> smoother, truer strokes
@@ -1288,6 +1361,8 @@ function DrawPad({ onRead, parsing }) {
       ctx.stroke(); markDirty();
     };
     const up = (e) => {
+      if (e.pointerId !== penId.current) return;
+      penId.current = null;
       drawing.current = false;
       try { c.releasePointerCapture(e.pointerId); } catch {}
     };
@@ -1302,7 +1377,8 @@ function DrawPad({ onRead, parsing }) {
     const tStart = (e) => {
       e.preventDefault();
       const f = fingers(e);
-      if (f.length >= 2) { panning.current = true; drawing.current = false; lastPanY.current = avgY(f); }
+      // a resting palm must not cut off a pencil stroke in progress
+      if (f.length >= 2 && !drawing.current) { panning.current = true; lastPanY.current = avgY(f); }
     };
     const tMove = (e) => {
       e.preventDefault();
@@ -1323,7 +1399,6 @@ function DrawPad({ onRead, parsing }) {
     const tEnd = (e) => {
       const f = fingers(e);
       if (f.length < 2) { panning.current = false; lastPanY.current = null; }
-      if (e.touches.length === 0) drawing.current = false;
     };
     c.addEventListener("touchstart", tStart, { passive: false });
     c.addEventListener("touchmove", tMove, { passive: false });
@@ -1381,7 +1456,7 @@ function DrawPad({ onRead, parsing }) {
   return (
     <div onContextMenu={e => e.preventDefault()} style={NOSEL}
       className={full ? "fixed inset-0 z-50 bg-white flex flex-col p-3 gap-2" : ""}>
-      {!full && <div className="text-xs text-slate-500 mb-2">아래 칸에 손가락이나 애플펜슬로 쓰세요. 두 손가락으로 위아래 스크롤. 레슨 중엔 "전체화면"으로 크게 쓰는 걸 권합니다.</div>}
+      {!full && <div className="text-xs text-slate-500 mb-2">아래 칸에 애플펜슬로 쓰세요(손가락으로는 써지지 않아요). 두 손가락으로 위아래 스크롤. 레슨 중엔 "전체화면"으로 크게 쓰는 걸 권합니다.</div>}
       <div className="flex gap-2 items-center flex-wrap">
         {toolBtn("pen", <PenLine size={14} />, "펜")}
         {toolBtn("eraser", <Eraser size={14} />, "지우개")}
@@ -1407,7 +1482,7 @@ function DrawPad({ onRead, parsing }) {
       </div>
 
       <div className="flex gap-2 items-center">
-        {full && <span className="text-xs text-slate-400" style={NOSEL}>펜슬·한 손가락 = 쓰기 · 두 손가락 = 스크롤</span>}
+        {full && <span className="text-xs text-slate-400" style={NOSEL}>펜슬 = 쓰기 · 두 손가락 = 스크롤 · 손가락으로는 써지지 않음</span>}
         <button onClick={read} disabled={!dirty || parsing} draggable={false} style={NOSEL}
           className="ml-auto px-5 py-2.5 rounded-lg bg-slate-900 text-white text-sm font-medium disabled:opacity-40 flex items-center gap-1.5">
           {parsing ? <Loader2 className="animate-spin" size={15} /> : <Sparkles size={15} />}

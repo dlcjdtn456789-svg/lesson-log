@@ -1,14 +1,15 @@
-// Renders the cumulative curriculum and the lesson-log backup as Word files.
+// Renders the cumulative curriculum and one lesson-log Word file per month.
 //   node render.mjs [--run 2026-09-14]
 import { existsSync, statSync, copyFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import {
   Document, Packer, Paragraph, TextRun, HeadingLevel, Table, TableRow, TableCell,
   WidthType, ShadingType, AlignmentType, BorderStyle, LevelFormat, Footer, PageNumber,
 } from "docx";
 import {
-  ROOT, PATHS, LEVELS, SECTIONS, SKILL_KEYS, asArr, asStr, localDate, ensureDir,
-  loadLessons, loadState, groupByMonth, parseArgs, print,
+  ROOT, DATA, PATHS, LEVELS, SECTIONS, SKILL_KEYS, asArr, asStr, localDate, ensureDir,
+  readJSON, writeJSON, loadLessons, loadState, groupByMonth, parseArgs, print,
 } from "./lib.mjs";
 
 const args = parseArgs(process.argv.slice(2));
@@ -226,14 +227,16 @@ function curriculumDoc(state, lessons) {
 const WEEKDAY = ["일", "월", "화", "수", "목", "금", "토"];
 const weekday = (d) => WEEKDAY[new Date(`${d}T00:00:00`).getDay()];
 
-function lessonLogDoc(lessons) {
+// one month's lessons only — each month gets its own file
+function lessonLogDoc(month, lessons) {
   const byStudent = {};
   lessons.forEach(l => { (byStudent[`${l.academy}||${l.student}`] ||= []).push(l); });
-  const period = lessons.length ? `${lessons[0].date} ~ ${lessons[lessons.length - 1].date}` : "-";
+  const [y, m] = month.split("-");
+  const title = `레슨일지 ${y}년 ${Number(m)}월`;
 
   const children = [
-    ...titleBlock("레슨일지 백업",
-      `백업일 ${runDate} · 기록 ${lessons.length}회 · 학생 ${Object.keys(byStudent).length}명 · ${period}`),
+    ...titleBlock(title,
+      `기록 ${lessons.length}회 · 학생 ${Object.keys(byStudent).length}명 · ${runDate} 정리`),
     h1("학생별 요약"),
     grid([1500, 1900, 800, 1300, 1300, 1238, 1600], [
       ["학생", "학원", "레슨", "첫 레슨", "최근 레슨", "최근 레벨", "최근 템포"],
@@ -249,9 +252,9 @@ function lessonLogDoc(lessons) {
   if (!lessons.length) children.push(para(t("백업할 레슨 기록이 없습니다.", { color: C.sub })));
 
   const LABEL_W = 1500;
-  groupByMonth(lessons).forEach((g, gi) => {
-    children.push(h1(`${g.month} (${g.entries.length}회)`, { pageBreakBefore: gi > 0 }));
-    g.entries.forEach(e => {
+  children.push(h1(`레슨 기록 (${lessons.length}회)`));
+  {
+    lessons.forEach(e => {
       children.push(h3(`${e.date.slice(5)} (${weekday(e.date)})   ${e.student}${e.academy ? ` · ${e.academy}` : ""}`));
       const rows = [
         ["레벨 · 템포", [e.level, e.bpm && `♩=${e.bpm}`].filter(Boolean).join("   ")],
@@ -272,9 +275,9 @@ function lessonLogDoc(lessons) {
         })),
       }));
     });
-  });
+  }
 
-  return buildDoc("레슨일지 백업", children);
+  return buildDoc(title, children);
 }
 
 /* ---------- main ---------- */
@@ -306,5 +309,17 @@ if (existsSync(PATHS.curriculumDoc) && state.log.some(l => l.run === runDate)) {
 }
 
 const curriculum = await save(curriculumDoc(state, lessons), PATHS.curriculumDoc);
-const lessonLog = await save(lessonLogDoc(lessons), join(PATHS.lessonLogDir, `레슨일지_${runDate}.docx`));
-print({ ok: true, run: runDate, curriculum, lessonLog, archived, units: state.units.length, lessons: lessons.length });
+// one file per month (레슨일지_YYYY-MM.docx); rewrite only months whose records changed
+const sigFile = join(DATA, "레슨일지_월별_서명.json");
+const sigs = readJSON(sigFile, {});
+const lessonLogs = [];
+for (const g of groupByMonth(lessons)) {
+  const path = join(PATHS.lessonLogDir, `레슨일지_${g.month}.docx`);
+  const sig = createHash("sha1").update(JSON.stringify(g.entries)).digest("hex");
+  if (sigs[g.month] === sig && existsSync(path)) continue;
+  const r = await save(lessonLogDoc(g.month, g.entries), path);
+  if (!r.warning) sigs[g.month] = sig;
+  lessonLogs.push({ month: g.month, count: g.entries.length, ...r });
+}
+writeJSON(sigFile, sigs);
+print({ ok: true, run: runDate, curriculum, lessonLogs, archived, units: state.units.length, lessons: lessons.length });
