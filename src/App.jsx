@@ -647,6 +647,17 @@ function StatCard({ label, value, sub }) {
   );
 }
 
+/* ---------- updates: the home-screen app can keep an old copy; check the live page ---------- */
+const BUILD_ID = typeof __BUILD_ID__ === "string" ? __BUILD_ID__ : "dev";
+async function liveBuildId() {
+  try {
+    const html = await fetch(`${location.pathname}?check=${Date.now()}`, { cache: "no-store" }).then(r => r.text());
+    return (html.match(/name="app-build" content="([^"]+)"/) || [])[1] || null;
+  } catch { return null; }
+}
+// load the newer page under a fresh address so no cache can hand back the old one
+const loadBuild = (id) => location.replace(`${location.pathname}?v=${encodeURIComponent(id)}`);
+
 export default function App() {
   const [lessons, setLessons] = useState([]);
   const [ready, setReady] = useState(false);
@@ -828,9 +839,25 @@ export default function App() {
     if (!ready) return;
     const t = setTimeout(() => {
       if (getAssessMode() === "app") runAssess();
-      else if (lessonsRef.current.some(l => l.skillsPending)) pullScoresFromDrive();
+      else pullScoresFromDrive(); // free: scores the PC made since last time
     }, 4000);
     return () => clearTimeout(t);
+  }, [ready]);
+
+  const [newBuild, setNewBuild] = useState(null);
+  useEffect(() => {
+    if (!ready || BUILD_ID === "dev") return;
+    const check = async (onOpen) => {
+      const live = await liveBuildId();
+      if (!live || live === BUILD_ID) return;
+      // on opening, nothing is being written yet: switch right away (once per version)
+      if (onOpen && sessionStorage.getItem("tried_build") !== live) { sessionStorage.setItem("tried_build", live); loadBuild(live); }
+      else setNewBuild(live);
+    };
+    check(true);
+    const onVis = () => { if (document.visibilityState === "visible") check(false); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
   }, [ready]);
 
   const savingRef = useRef(false);
@@ -1152,7 +1179,7 @@ export default function App() {
           </div>
           <div>
             <div className="font-bold tracking-tight leading-none">레슨 로그</div>
-            <div className="text-[11px] text-slate-400 leading-none mt-0.5">드럼 레슨 관리 · 실력 통계</div>
+            <div className="text-[11px] text-slate-400 leading-none mt-0.5">드럼 레슨 관리 · 실력 통계 · v{BUILD_ID}</div>
           </div>
           <div className="ml-auto flex items-center gap-2">
             <SaveChip state={saveState} count={lessons.length} drive={driveLast} />
@@ -1181,6 +1208,14 @@ export default function App() {
           </div>
         )}
       </header>
+      {newBuild && (
+        <div className="bg-amber-100 border-b border-amber-300 text-amber-900 text-sm">
+          <div className="max-w-6xl mx-auto px-4 py-2 flex items-center gap-3">
+            <span>새 버전(v{newBuild})이 있습니다. 쓰던 내용은 임시 저장됩니다.</span>
+            <button onClick={() => loadBuild(newBuild)} className="ml-auto px-3 py-1 rounded-lg bg-amber-500 text-slate-900 font-medium shrink-0">지금 업데이트</button>
+          </div>
+        </div>
+      )}
 
       <main className="max-w-6xl mx-auto px-4 py-6">
         {loadWarn && (
