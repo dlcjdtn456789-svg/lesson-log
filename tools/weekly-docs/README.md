@@ -20,5 +20,6 @@ Google Drive; `fetch.mjs` reads them back with a shared key. Outputs and state l
 | `apply.mjs --patch <f> (--month M \| --requests) [--run D]` | merge a patch; removals/edits/moves only with `--requests` |
 | `render.mjs [--run D]` | write both .docx files; archives the previous curriculum when this run changed it |
 | `log.mjs "<text>"` | append to `실행 기록.txt` |
+| `skills.mjs [--save <json> \| --push]` | skill scores without API credit: list unscored lessons, store Claude's scores (`_데이터\실력지표.json`, keyed by id + lesson fingerprint), upload them into the Drive backup |
 
 Setup: `npm install` in this folder.

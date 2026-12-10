@@ -225,17 +225,55 @@ function aiErrorText(e, what = "AI 기능") {
 /* ---------- API usage counted on this device (the API has no balance lookup) ---------- */
 const USAGE_STORAGE = "lesson_api_usage";
 function loadUsage() { try { return JSON.parse(localStorage.getItem(USAGE_STORAGE) || "{}"); } catch { return {}; } }
-function recordUsage(u) {
+// US$ per million tokens [input, output]; the app sends no cached prompts
+const PRICES = { "claude-haiku-5-5": [0.1, 0.5], "claude-sonnet-5": [2, 10], "claude-sonnet-5-5": [2, 10],
+  "claude-opus-5": [5, 25], "claude-opus-5-5": [4, 20] };
+const priceOf = (model) => PRICES[model] || PRICES[DEFAULT_MODEL];
+const costOf = (u, model) => {
+  const [pi, po] = priceOf(model);
+  const input = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) * 1.25 + (u.cache_read_input_tokens || 0) * 0.1;
+  return (input * pi + (u.output_tokens || 0) * po) / 1e6;
+};
+// balance the teacher read in the console, minus what this device has spent since
+const CREDIT_STORAGE = "lesson_api_credit";
+function loadCredit() { try { return JSON.parse(localStorage.getItem(CREDIT_STORAGE) || "null"); } catch { return null; } }
+function setCreditBase(amount) {
+  localStorage.setItem(CREDIT_STORAGE, JSON.stringify({ base: amount, at: new Date().toISOString(), spent: 0 }));
+}
+const creditLeft = (c = loadCredit()) => c ? c.base - c.spent : null;
+const usd = (n) => `$${n < 0.1 ? n.toFixed(3) : n.toFixed(2)}`;
+function recordUsage(u, model = getModel()) {
   if (!u) return;
   try {
     const all = loadUsage(), mo = todayLocal().slice(0, 7);
-    const cur = all[mo] || { calls: 0, input: 0, output: 0 };
+    const cur = all[mo] || { calls: 0, input: 0, output: 0, cost: 0 };
+    const cost = costOf(u, model);
     cur.calls++;
     cur.input += (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
     cur.output += u.output_tokens || 0;
+    cur.cost = (cur.cost || 0) + cost;
     all[mo] = cur;
     localStorage.setItem(USAGE_STORAGE, JSON.stringify(all));
+    const c = loadCredit();
+    if (c) { c.spent += cost; localStorage.setItem(CREDIT_STORAGE, JSON.stringify(c)); }
   } catch {}
+}
+
+/* ---------- who scores the skill indicators: the PC (free) or the app (API credit) ---------- */
+const ASSESS_MODE_STORAGE = "lesson_assess_mode";
+const getAssessMode = () => { try { return localStorage.getItem(ASSESS_MODE_STORAGE) || "pc"; } catch { return "pc"; } };
+// rough cost of re-scoring lessons with the API (input history + thinking + answer per call of 10)
+function estimateAssessCost(lessons, ids) {
+  const groups = {};
+  lessons.filter(l => ids.has(l.id) && l.student).forEach(l => { (groups[`${l.academy}||${l.student}`] ||= []).push(l); });
+  const [pi, po] = priceOf(getModel());
+  let cost = 0;
+  Object.values(groups).forEach(g => {
+    const hist = lessons.filter(l => l.student === g[0].student && l.academy === g[0].academy).length;
+    const calls = Math.ceil(g.length / 10);
+    cost += calls * ((1500 + hist * 180) * pi + (2500 + 10 * 150) * po) / 1e6;
+  });
+  return cost;
 }
 
 /* ---------- recognition hints: what this teacher's own records say ---------- */
@@ -305,16 +343,29 @@ function mergeCorrections(incoming) {
   return added;
 }
 
-// skill scores made elsewhere (another device, or the PC) are taken over for lessons this
-// device already has; only the scores move, never what the lesson says
+// fingerprint of what a score was made from (same fields as needsAssess; same function on the PC)
+function scoreHash(l) {
+  const s = [l.date, l.content, l.homework, l.memo, l.wrist].map(v => String(v ?? "")).join("\u0001")
+    + "\u0001" + JSON.stringify(l.tempos || []);
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+// skill scores made elsewhere (the PC, another device) are taken over for lessons this device
+// already has; only the scores move, never what the lesson says
 function mergeScores(local, incoming) {
   const byId = new Map(incoming.filter(a => a && a.id && a.skillsBy === "ai" && a.ai).map(a => [a.id, a]));
   let n = 0;
   const next = local.map(l => {
     const r = byId.get(l.id);
-    if (!r || l.skillsPending || (l.ai?.at && l.ai.at >= (r.ai.at || ""))) return l;
+    if (!r) return l;
+    // made from this exact lesson text: take it unless ours is newer and not waiting
+    const fits = r.ai.hash ? r.ai.hash === scoreHash(l) : !l.skillsPending;
+    if (!fits) return l;
+    if (!l.skillsPending && l.skillsBy === "ai" && l.ai?.at && l.ai.at >= (r.ai.at || "")) return l;
     n++;
-    return { ...l, skills: r.skills, skillsBy: "ai", ai: r.ai };
+    const { skillsPending, skillsTries, ...rest } = l;
+    return { ...rest, skills: r.skills, skillsBy: "ai", ai: r.ai };
   });
   return { next, n };
 }
@@ -722,9 +773,10 @@ export default function App() {
   // scores the given lessons (default: every lesson waiting for one), student by student
   const runAssess = async (list = lessonsRef.current, ids = null, onProgress) => {
     if (!getApiKey()) return { done: 0, failed: 0 };
+    if (!ids && getAssessMode() !== "app") return { done: 0, failed: 0 }; // the PC scores them for free
     if (assessing.current) return { done: 0, failed: 0, busy: true };
     lessonsRef.current = list; // the list just committed is newer than the last render
-    const targets = list.filter(l => l.student && (ids ? ids.has(l.id) : l.skillsPending));
+    const targets = list.filter(l => l.student && (ids ? ids.has(l.id) : l.skillsPending && (l.skillsTries || 0) < 2));
     if (!targets.length) return { done: 0, failed: 0 };
     assessing.current = true;
     const groups = {};
@@ -750,7 +802,7 @@ export default function App() {
             if (!r) return l;
             const { skillsPending, ...rest } = l;
             return { ...rest, skills: r.skills, skillsBy: "ai",
-              ai: { wrist: r.wrist, songs: r.songs, reason: r.reason, at } };
+              ai: { wrist: r.wrist, songs: r.songs, reason: r.reason, at, hash: scoreHash(l) } };
           });
           lessonsRef.current = next; setLessons(next); await persist(next);
           // later lessons in the same window see the fresh scores as "앞선 점수"
@@ -760,6 +812,11 @@ export default function App() {
           failed += part.length; lastError = e;
           // no point trying the other students: the same thing will stop them too
           if (e && ["NO_API_KEY", "OFFLINE", "NETWORK", "BAD_KEY", "NO_CREDIT", "BAD_MODEL"].includes(e.code)) { stop = true; break; }
+          // a lesson the AI keeps failing on is not retried on every app start (each try costs credit)
+          if (!ids) {
+            const next = lessonsRef.current.map(l => part.includes(l.id) ? { ...l, skillsTries: (l.skillsTries || 0) + 1 } : l);
+            lessonsRef.current = next; setLessons(next); await persist(next);
+          }
         }
       }
     }
@@ -769,7 +826,10 @@ export default function App() {
   // lessons saved offline (or before a key was set) are scored the next time the app is open
   useEffect(() => {
     if (!ready) return;
-    const t = setTimeout(() => runAssess(), 4000);
+    const t = setTimeout(() => {
+      if (getAssessMode() === "app") runAssess();
+      else if (lessonsRef.current.some(l => l.skillsPending)) pullScoresFromDrive();
+    }, 4000);
     return () => clearTimeout(t);
   }, [ready]);
 
@@ -1158,7 +1218,8 @@ export default function App() {
         {tab === "students" && selStudent &&
           <StudentDetail s={students.find(x => x.student === selStudent.student && x.academy === selStudent.academy)}
             onBack={() => setSelStudent(null)} onEdit={startEdit} onDelete={removeEntry}
-            onReassess={(ids) => runAssess(lessonsRef.current, new Set(ids))} />}
+            onReassess={(ids) => runAssess(lessonsRef.current, new Set(ids))}
+            onEstimate={(ids) => estimateAssessCost(lessonsRef.current, new Set(ids))} />}
         {tab === "report" && lessons.length > 0 &&
           <MonthlyReport lessons={lessons} students={students} />}
         {tab === "batch" &&
@@ -1664,7 +1725,7 @@ function StudentGrid({ students, onOpen }) {
 }
 
 /* ================= Student detail ================= */
-function StudentDetail({ s, onBack, onEdit, onDelete, onReassess }) {
+function StudentDetail({ s, onBack, onEdit, onDelete, onReassess, onEstimate }) {
   const [busy, setBusy] = useState("");
   if (!s) return null;
   const scored = s.entries.filter(e => e.skills && !e.skillsPending);
@@ -1675,6 +1736,8 @@ function StudentDetail({ s, onBack, onEdit, onDelete, onReassess }) {
   const notAi = s.entries.filter(e => e.skillsBy !== "ai").length;
   const reassess = async () => {
     if (!getApiKey()) { alert("설정에서 Anthropic API 키를 먼저 입력하세요."); return; }
+    const est = onEstimate(s.entries.map(e => e.id)), left = creditLeft();
+    if (!confirm(`${s.student} 학생 레슨 ${s.entries.length}개를 AI로 다시 매깁니다.\n예상 비용: 약 ${usd(est)}${left != null ? ` (추정 잔액 ${usd(left)})` : ""}\n\n크레딧 없이 하려면 PC의 Claude에게 "레슨로그 실력 지표 매겨줘"라고 하세요.\n진행할까요?`)) return;
     setBusy("매기는 중…");
     const r = await onReassess(s.entries.map(e => e.id));
     setBusy("");
@@ -2743,25 +2806,46 @@ function Field({ label, children }) {
 /* ================= API usage on this device ================= */
 function UsageCard() {
   const usage = loadUsage();
+  const [credit, setCredit] = useState(loadCredit());
+  const [input, setInput] = useState("");
+  const saveBase = () => {
+    const v = parseFloat(String(input).replace(/[$,\s]/g, ""));
+    if (!(v >= 0)) { alert("콘솔에 보이는 잔액을 숫자로 입력하세요. 예: 2.13"); return; }
+    setCreditBase(v); setCredit(loadCredit()); setInput("");
+  };
+  const left = creditLeft(credit);
   const months = Object.keys(usage).sort().reverse().slice(0, 4);
   const fmt = (n) => n >= 10000 ? `${(n / 10000).toFixed(1)}만` : n.toLocaleString("ko-KR");
   return (
     <div className={card + " p-6 space-y-3"}>
       <div className="font-semibold text-slate-800">AI 사용량 (이 기기)</div>
-      <p className="text-sm text-slate-500">
-        API 키로는 남은 잔액(크레딧)을 조회할 수 없어서, 이 앱이 쓴 토큰 양을 이 기기에서 직접 세어 보여 줍니다.
-        실제 남은 금액은 Anthropic 콘솔의 결제(Billing) 화면에서 확인하세요. 잔액이 떨어지면 필기 읽기 때 "크레딧이 부족합니다"라고 알려 드립니다.
-      </p>
+      <div className={`rounded-lg p-3 ${left != null && left < 0.5 ? "bg-red-50 border border-red-200" : "bg-slate-50"}`}>
+        {credit ? (<>
+          <div className="text-sm text-slate-500">추정 잔액</div>
+          <div className={`text-2xl font-bold tabular-nums ${left < 0.5 ? "text-red-600" : "text-slate-900"}`}>{usd(Math.max(0, left))}</div>
+          <div className="text-xs text-slate-500 mt-0.5">
+            {new Date(credit.at).toLocaleDateString("sv-SE")}에 입력한 {usd(credit.base)}에서 이 기기가 쓴 {usd(credit.spent)}를 뺀 값입니다.
+            {left < 0.5 && " 잔액이 얼마 남지 않았습니다."}
+          </div>
+        </>) : <div className="text-sm text-slate-600">콘솔 결제 화면의 잔액을 한 번 입력해 두면, 그 뒤로 쓴 만큼 빼서 남은 금액을 보여 드립니다.</div>}
+        <div className="flex gap-2 mt-2">
+          <input value={input} onChange={e => setInput(e.target.value)} inputMode="decimal" placeholder={credit ? "콘솔 잔액으로 다시 맞추기 (예: 2.13)" : "현재 잔액 (예: 2.13)"}
+            className="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-slate-300 text-sm" />
+          <button onClick={saveBase} className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-sm font-medium shrink-0">잔액 저장</button>
+        </div>
+        <p className="text-[11px] text-slate-400 mt-1.5">응답마다 오는 토큰 수에 모델 요금을 곱해 계산합니다. 다른 기기에서 쓴 금액은 빠지지 않으니 가끔 콘솔 값으로 다시 맞춰 주세요.</p>
+      </div>
       {months.length ? (
         <table className="w-full text-sm">
           <thead><tr className="text-left text-slate-400 border-b border-slate-200">
             <th className="py-1.5 font-medium">달</th><th className="py-1.5 font-medium text-right">AI 호출</th>
-            <th className="py-1.5 font-medium text-right">보낸 토큰</th><th className="py-1.5 font-medium text-right">받은 토큰</th>
+            <th className="py-1.5 font-medium text-right">보낸 토큰</th><th className="py-1.5 font-medium text-right">받은 토큰</th><th className="py-1.5 font-medium text-right">금액</th>
           </tr></thead>
           <tbody>{months.map(m => (
             <tr key={m} className="border-b border-slate-100">
               <td className="py-1.5">{m}</td><td className="py-1.5 text-right tabular-nums">{usage[m].calls}회</td>
               <td className="py-1.5 text-right tabular-nums">{fmt(usage[m].input)}</td><td className="py-1.5 text-right tabular-nums">{fmt(usage[m].output)}</td>
+              <td className="py-1.5 text-right tabular-nums">{usd(usage[m].cost ?? (usage[m].input * 2 + usage[m].output * 10) / 1e6)}</td>
             </tr>))}
           </tbody>
         </table>
@@ -2778,11 +2862,14 @@ function UsageCard() {
 function SettingsPage({ onBack, lessons, driveLast, onDriveBackup, correctionCount, onResetCorrections, onReassessAll, onPullScores }) {
   const [rescore, setRescore] = useState("");
   const [pullMsg, setPullMsg] = useState("");
+  const [mode, setMode] = useState(getAssessMode());
+  const pickMode = (m) => { localStorage.setItem(ASSESS_MODE_STORAGE, m); setMode(m); };
   const pull = async () => { setPullMsg("가져오는 중…"); setPullMsg(await onPullScores()); };
   const notAi = lessons.filter(l => l.student && l.skillsBy !== "ai").length;
   const doRescore = async () => {
     if (!getApiKey()) { alert("먼저 위에 API 키를 저장하세요."); return; }
-    if (!confirm(`레슨 ${lessons.length}개의 실력 지표를 학생별 기록 흐름에 맞춰 AI가 다시 매깁니다. 학생 수만큼 AI를 호출하며 몇 분 걸릴 수 있습니다. 진행할까요?`)) return;
+    const est = estimateAssessCost(lessons, new Set(lessons.map(l => l.id))), left = creditLeft();
+    if (!confirm(`레슨 ${lessons.length}개의 실력 지표를 AI가 다시 매깁니다(몇 분 걸림).\n예상 비용: 약 ${usd(est)}${left != null ? ` (추정 잔액 ${usd(left)})` : ""}\n\n크레딧 없이 하려면 PC의 Claude에게 "레슨로그 실력 지표 전체 다시 매겨줘"라고 하세요.\n그래도 크레딧으로 진행할까요?`)) return;
     setRescore("시작하는 중…");
     const r = await onReassessAll((n, total) => setRescore(`학생 ${n}/${total}명 매기는 중…`));
     if (r.busy) { setRescore("방금 저장한 레슨을 매기는 중입니다. 잠시 뒤 다시 눌러 주세요."); return; }
@@ -2863,17 +2950,25 @@ function SettingsPage({ onBack, lessons, driveLast, onDriveBackup, correctionCou
       <div className={card + " p-6 space-y-3"}>
         <div className="font-semibold text-slate-800 flex items-center gap-1.5"><Sparkles size={17} /> 실력 지표 자동 평가</div>
         <p className="text-sm text-slate-500">
-          레슨을 저장하면 AI가 그 학생의 지난 기록(곡 수준·진도·손목 연습 템포)과 비교해 실력 지표를 매기고, 기록에서 손목 템포와 곡 템포를 나눠 정리합니다.
-          예전 기록은 직접 매긴 값이거나 손목·곡 템포가 섞여 있으니, 아래 버튼으로 한 번 전체를 다시 매기면 그래프가 정확해집니다.
+          AI가 학생의 지난 기록(곡 수준·진도·손목 연습 템포)과 비교해 실력 지표를 매기고, 손목 템포와 곡 템포를 나눠 정리합니다. 누가 매길지 고르세요.
         </p>
+        <div className="grid gap-2">
+          {[["pc", "PC에서 무료로 (추천)", "새 레슨은 '매기는 중'으로 두었다가, 매주 월요일 PC 정리 때(또는 PC의 Claude에게 부탁할 때) 크레딧 없이 매깁니다. 앱을 열면 드라이브에서 자동으로 가져옵니다."],
+            ["app", "저장할 때 바로 (크레딧 사용)", "저장 즉시 API로 매깁니다. 레슨 하나에 약 $0.02~0.05."]].map(([v, t, d]) => (
+            <label key={v} className={`flex gap-2 p-3 rounded-lg border cursor-pointer ${mode === v ? "border-amber-400 bg-amber-50" : "border-slate-200"}`}>
+              <input type="radio" name="assessMode" checked={mode === v} onChange={() => pickMode(v)} className="mt-1" />
+              <span><span className="text-sm font-medium text-slate-800">{t}</span><span className="block text-xs text-slate-500 mt-0.5">{d}</span></span>
+            </label>))}
+        </div>
         <div className="text-sm text-slate-600">AI가 아직 매기지 않은 레슨: <b className="tabular-nums">{notAi}</b>개 / 전체 {lessons.length}개</div>
+        <p className="text-xs text-slate-400">아래 '전체 다시 매기기'는 크레딧을 씁니다(누르면 예상 비용을 먼저 보여 줍니다).</p>
         <button onClick={doRescore} disabled={!!rescore && rescore.endsWith("…")}
           className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium flex items-center gap-1.5 disabled:opacity-50">
           {rescore.endsWith("…") ? <Loader2 size={15} className="animate-spin" /> : <Sparkles size={15} />} 전체 다시 매기기
         </button>
         {rescore && <div className="text-xs text-slate-500">{rescore}</div>}
         <div className="border-t border-slate-100 pt-3">
-          <p className="text-xs text-slate-500 mb-2">PC에서 매긴 실력 지표를 드라이브 백업에 넣어 두었다면, 아래 버튼으로 이 기기에 가져옵니다(크레딧이 들지 않고, 레슨 내용은 바뀌지 않습니다).</p>
+          <p className="text-xs text-slate-500 mb-2">PC에서 매긴 실력 지표를 이 기기로 가져옵니다(크레딧 없음, 레슨 내용은 바뀌지 않음). 앱을 열 때 자동으로도 가져옵니다.</p>
           <button onClick={pull} disabled={pullMsg === "가져오는 중…"}
             className="px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium flex items-center gap-1.5 disabled:opacity-50">
             {pullMsg === "가져오는 중…" ? <Loader2 size={15} className="animate-spin" /> : <CloudUpload size={15} className="rotate-180" />} 드라이브에서 실력 지표 가져오기
