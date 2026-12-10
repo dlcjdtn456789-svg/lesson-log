@@ -157,21 +157,82 @@ async function callAnthropic(messages, maxTokens) {
     e.code = "NO_API_KEY";
     throw e;
   }
-  const resp = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-api-key": key,
-      "anthropic-version": "2023-06-01",
-      "anthropic-dangerous-direct-browser-access": "true",
-    },
-    body: JSON.stringify({ model: getModel(), max_tokens: maxTokens, messages }),
-  });
+  if (!navigator.onLine) throw aiError("OFFLINE");
+  let resp;
+  try {
+    resp = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": key,
+        "anthropic-version": "2023-06-01",
+        "anthropic-dangerous-direct-browser-access": "true",
+      },
+      body: JSON.stringify({ model: getModel(), max_tokens: maxTokens, messages }),
+    });
+  } catch {
+    // no answer at all: the connection dropped (or a wifi login page is in the way)
+    throw aiError(navigator.onLine ? "NETWORK" : "OFFLINE");
+  }
   if (!resp.ok) {
     const t = await resp.text();
-    throw new Error("API " + resp.status + ": " + t.slice(0, 300));
+    let type = "", msg = "";
+    try { const j = JSON.parse(t); type = j?.error?.type || ""; msg = j?.error?.message || ""; } catch {}
+    const code =
+      resp.status === 401 || type === "authentication_error" ? "BAD_KEY"
+      : resp.status === 403 || type === "permission_error" ? "BAD_KEY"
+      : /credit balance|billing|purchase credits/i.test(msg) ? "NO_CREDIT"
+      : resp.status === 404 || type === "not_found_error" ? "BAD_MODEL"
+      : resp.status === 429 || type === "rate_limit_error" ? "RATE"
+      : resp.status === 529 || type === "overloaded_error" ? "BUSY"
+      : resp.status >= 500 ? "SERVER"
+      : resp.status === 413 || type === "request_too_large" ? "TOO_LARGE"
+      : "API";
+    throw aiError(code, `HTTP ${resp.status} ${msg}`.trim());
   }
-  return resp.json();
+  const data = await resp.json();
+  recordUsage(data.usage);
+  return data;
+}
+
+function aiError(code, detail = "") {
+  const e = new Error(code + (detail ? ": " + detail : ""));
+  e.code = code; e.detail = detail;
+  return e;
+}
+// what went wrong, in words the teacher can act on
+function aiErrorText(e, what = "AI 기능") {
+  const c = e && e.code;
+  const m = {
+    NO_API_KEY: "AI를 쓰려면 오른쪽 위 '설정'에서 Anthropic API 키를 먼저 입력하세요.",
+    OFFLINE: "인터넷에 연결되어 있지 않습니다. 와이파이나 데이터를 켠 뒤 다시 눌러 주세요. 필기는 그대로 남아 있어요.",
+    NETWORK: "AI 서버에 연결하지 못했습니다. 인터넷이 불안정하거나 와이파이 로그인 화면이 막고 있을 수 있어요. 연결을 확인하고 다시 눌러 주세요.",
+    BAD_KEY: "API 키가 올바르지 않거나 사용이 중지되었습니다. '설정'에서 키를 다시 확인하세요.",
+    NO_CREDIT: "Anthropic 계정의 크레딧(잔액)이 부족합니다. console.anthropic.com 의 결제(Billing) 화면에서 충전한 뒤 다시 시도하세요.",
+    BAD_MODEL: "'설정'의 모델 이름을 찾을 수 없습니다. 모델 칸을 비우고 저장하면 기본 모델로 돌아갑니다.",
+    RATE: "잠깐 사이에 요청이 너무 많았습니다. 1분쯤 뒤 다시 눌러 주세요.",
+    BUSY: "AI 서버가 지금 혼잡합니다. 잠시 뒤 다시 눌러 주세요.",
+    SERVER: "AI 서버에 일시적인 문제가 있습니다. 잠시 뒤 다시 눌러 주세요.",
+    TOO_LARGE: "보낸 이미지가 너무 큽니다. 필기를 나눠서(다음 학생) 읽거나 사진을 작게 찍어 주세요.",
+    PARSE: what + "의 결과를 정리하지 못했습니다(글씨를 알아보기 어려웠을 수 있어요). 다시 눌러 보거나 더 또렷하게 써 주세요.",
+  }[c];
+  return m || `${what}에 실패했습니다.${e?.detail ? " (" + e.detail.slice(0, 120) + ")" : ""} 잠시 뒤 다시 시도하세요.`;
+}
+
+/* ---------- API usage counted on this device (the API has no balance lookup) ---------- */
+const USAGE_STORAGE = "lesson_api_usage";
+function loadUsage() { try { return JSON.parse(localStorage.getItem(USAGE_STORAGE) || "{}"); } catch { return {}; } }
+function recordUsage(u) {
+  if (!u) return;
+  try {
+    const all = loadUsage(), mo = todayLocal().slice(0, 7);
+    const cur = all[mo] || { calls: 0, input: 0, output: 0 };
+    cur.calls++;
+    cur.input += (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
+    cur.output += u.output_tokens || 0;
+    all[mo] = cur;
+    localStorage.setItem(USAGE_STORAGE, JSON.stringify(all));
+  } catch {}
 }
 
 /* ---------- recognition hints: what this teacher's own records say ---------- */
@@ -385,7 +446,9 @@ JSON 배열만 출력하세요(설명·마크다운 금지). "[평가]" 레슨�
   const data = await callAnthropic([{ role: "user", content: prompt }], Math.min(16000, 600 + 260 * want.size));
   const text = data.content.filter(c => c.type === "text").map(c => c.text).join("\n")
     .replace(/```json/g, "").replace(/```/g, "").trim();
-  const arr = JSON.parse(text.slice(text.indexOf("["), text.lastIndexOf("]") + 1));
+  let arr;
+  try { arr = JSON.parse(text.slice(text.indexOf("["), text.lastIndexOf("]") + 1)); }
+  catch { throw aiError("PARSE"); }
   const c5 = (n) => { const v = Math.round(Number(n)); return v >= 1 && v <= 5 ? v : 3; };
   return arr.filter(a => a && want.has(a.id)).map(a => ({
     id: a.id,
@@ -436,7 +499,9 @@ async function parseImage(src, hints, single = false) {
   }], 4000);
   const text = data.content.filter(c => c.type === "text").map(c => c.text).join("\n")
     .replace(/```json/g, "").replace(/```/g, "").trim();
-  const parsed = JSON.parse(text);
+  let parsed;
+  try { parsed = JSON.parse(text.slice(text.indexOf("["), text.lastIndexOf("]") + 1) || text); }
+  catch { throw aiError("PARSE"); }
   return Array.isArray(parsed) ? parsed : [parsed];
 }
 
@@ -646,8 +711,9 @@ export default function App() {
     assessing.current = true;
     const groups = {};
     targets.forEach(t => { (groups[`${t.academy}||${t.student}`] ||= []).push(t.id); });
-    let done = 0, failed = 0, n = 0;
+    let done = 0, failed = 0, n = 0, lastError = null, stop = false;
     for (const [key, tids] of Object.entries(groups)) {
+      if (stop) { failed += tids.length; continue; }
       onProgress?.(++n, Object.keys(groups).length);
       const [academy, student] = key.split("||");
       const hist = lessonsRef.current.filter(l => l.student === student && l.academy === academy)
@@ -673,13 +739,14 @@ export default function App() {
           ctx.forEach((w, j) => { if (byId[w.id]) ctx[j] = next.find(x => x.id === w.id); });
           done += res.length; failed += part.length - res.length;
         } catch (e) {
-          failed += part.length;
-          if (e && e.code === "NO_API_KEY") break;
+          failed += part.length; lastError = e;
+          // no point trying the other students: the same thing will stop them too
+          if (e && ["NO_API_KEY", "OFFLINE", "NETWORK", "BAD_KEY", "NO_CREDIT", "BAD_MODEL"].includes(e.code)) { stop = true; break; }
         }
       }
     }
     assessing.current = false;
-    return { done, failed };
+    return { done, failed, error: lastError ? aiErrorText(lastError, "실력 지표 매기기") : "" };
   };
   // lessons saved offline (or before a key was set) are scored the next time the app is open
   useEffect(() => {
@@ -790,12 +857,13 @@ export default function App() {
     setParsing(true); setParseErr("");
     setNote({ src: `data:image/png;base64,${base64}`, kind: "draw", splits });
     const base = editing || emptyEntry();
+    let lastErr = null;
     try {
       const hints = buildHints(lessons, base.academy);
       const results = await Promise.all(segments.map(seg =>
         parseImage({ base64: seg.split(",")[1], mediaType: "image/png" }, hints, true)
-          .then(arr => arr[0] || {}).catch(() => null)));
-      if (results.every(r => r === null)) throw new Error("all failed");
+          .then(arr => arr[0] || {}).catch(err => { lastErr = err; return null; })));
+      if (results.every(r => r === null)) throw lastErr || aiError("PARSE");
       const date = results.find(r => r?.date)?.date || base.date || todayLocal();
       const academy = base.academy || results.find(r => r?.academy)?.academy || "";
       const original = (p) => Object.fromEntries(CORRECTION_FIELDS.map(f => [f, String(p?.[f] ?? "").trim()]));
@@ -807,11 +875,9 @@ export default function App() {
       });
       setBatch(entries); setEditing(null); setTab("batch");
       if (results.some(r => r === null))
-        alert("일부 학생의 필기를 읽지 못했습니다. 빈 칸으로 둔 학생은 필기를 보며 직접 채워 주세요.");
+        alert("일부 학생의 필기를 읽지 못했습니다. 빈 칸으로 둔 학생은 필기를 보며 직접 채워 주세요.\n\n이유: " + aiErrorText(lastErr, "필기 읽기"));
     } catch (e) {
-      setParseErr(e && e.code === "NO_API_KEY"
-        ? "AI 자동 인식을 쓰려면 먼저 오른쪽 위 '설정'에서 Anthropic API 키를 입력하세요."
-        : "필기를 읽지 못했습니다. 잠시 뒤 다시 시도하거나 아래에 직접 입력하세요.");
+      setParseErr(aiErrorText(e, "필기 읽기"));
     }
     setParsing(false);
   };
@@ -849,9 +915,8 @@ export default function App() {
         }));
       }
     } catch (e) {
-      setParseErr(e && e.code === "NO_API_KEY"
-        ? "AI 자동 인식을 쓰려면 먼저 오른쪽 위 '설정'에서 Anthropic API 키를 입력하세요. (키 없이도 아래에 직접 입력해 저장할 수 있어요.)"
-        : failMsg);
+      setParseErr(e && e.code === "PARSE" ? failMsg : aiErrorText(e, "필기 읽기") +
+        (e && e.code === "NO_API_KEY" ? " (키 없이도 아래에 직접 입력해 저장할 수 있어요.)" : ""));
     }
     setParsing(false);
   };
@@ -1321,9 +1386,7 @@ function MonthlyReport({ lessons, students }) {
       const data = await callAnthropic([{ role: "user", content: prompt }], 1500);
       setAiText(data.content.filter(c => c.type === "text").map(c => c.text).join("\n").trim());
     } catch (e) {
-      setAiText(e && e.code === "NO_API_KEY"
-        ? "AI 총평을 쓰려면 먼저 오른쪽 위 '설정'에서 Anthropic API 키를 입력하세요."
-        : "요약을 생성하지 못했습니다. 키가 올바른지 확인 후 다시 시도하세요.");
+      setAiText(aiErrorText(e, "AI 총평"));
     }
     setBusy(false);
   };
@@ -1579,7 +1642,9 @@ function StudentDetail({ s, onBack, onEdit, onDelete, onReassess }) {
     setBusy("매기는 중…");
     const r = await onReassess(s.entries.map(e => e.id));
     setBusy("");
-    alert(r.failed ? `${r.done}개를 매겼고 ${r.failed}개는 실패했습니다. 잠시 뒤 다시 시도하세요.` : `${r.done}개 레슨의 실력 지표를 다시 매겼습니다.`);
+    alert(r.busy ? "방금 저장한 레슨을 매기는 중입니다. 잠시 뒤 다시 눌러 주세요."
+      : r.failed ? `${r.done}개를 매겼고 ${r.failed}개는 못 매겼습니다.
+${r.error}` : `${r.done}개 레슨의 실력 지표를 다시 매겼습니다.`);
   };
 
   return (
@@ -1758,7 +1823,7 @@ ${lines}
       const data = await callAnthropic([{ role: "user", content: prompt }], 1200);
       setText(data.content.filter(c => c.type === "text").map(c => c.text).join("\n").trim());
     } catch (e) {
-      setText(e && e.code === "NO_API_KEY" ? "설정에서 Anthropic API 키를 먼저 입력하세요." : "문구를 만들지 못했습니다. 잠시 뒤 다시 시도하세요.");
+      setText(aiErrorText(e, "문구 만들기"));
     }
     setBusy(false);
   };
@@ -2639,6 +2704,40 @@ function Field({ label, children }) {
   );
 }
 
+/* ================= API usage on this device ================= */
+function UsageCard() {
+  const usage = loadUsage();
+  const months = Object.keys(usage).sort().reverse().slice(0, 4);
+  const fmt = (n) => n >= 10000 ? `${(n / 10000).toFixed(1)}만` : n.toLocaleString("ko-KR");
+  return (
+    <div className={card + " p-6 space-y-3"}>
+      <div className="font-semibold text-slate-800">AI 사용량 (이 기기)</div>
+      <p className="text-sm text-slate-500">
+        API 키로는 남은 잔액(크레딧)을 조회할 수 없어서, 이 앱이 쓴 토큰 양을 이 기기에서 직접 세어 보여 줍니다.
+        실제 남은 금액은 Anthropic 콘솔의 결제(Billing) 화면에서 확인하세요. 잔액이 떨어지면 필기 읽기 때 "크레딧이 부족합니다"라고 알려 드립니다.
+      </p>
+      {months.length ? (
+        <table className="w-full text-sm">
+          <thead><tr className="text-left text-slate-400 border-b border-slate-200">
+            <th className="py-1.5 font-medium">달</th><th className="py-1.5 font-medium text-right">AI 호출</th>
+            <th className="py-1.5 font-medium text-right">보낸 토큰</th><th className="py-1.5 font-medium text-right">받은 토큰</th>
+          </tr></thead>
+          <tbody>{months.map(m => (
+            <tr key={m} className="border-b border-slate-100">
+              <td className="py-1.5">{m}</td><td className="py-1.5 text-right tabular-nums">{usage[m].calls}회</td>
+              <td className="py-1.5 text-right tabular-nums">{fmt(usage[m].input)}</td><td className="py-1.5 text-right tabular-nums">{fmt(usage[m].output)}</td>
+            </tr>))}
+          </tbody>
+        </table>
+      ) : <div className="text-sm text-slate-400">이 기기에서 아직 기록된 사용량이 없습니다(이번 업데이트부터 셉니다).</div>}
+      <div className="flex gap-3 flex-wrap text-sm">
+        <a href="https://console.anthropic.com/settings/billing" target="_blank" rel="noopener" className="inline-flex items-center gap-1 text-amber-700 hover:underline">남은 크레딧·충전 <ExternalLink size={13} /></a>
+        <a href="https://console.anthropic.com/usage" target="_blank" rel="noopener" className="inline-flex items-center gap-1 text-amber-700 hover:underline">사용 내역(금액) <ExternalLink size={13} /></a>
+      </div>
+    </div>
+  );
+}
+
 /* ================= Settings (API key) ================= */
 function SettingsPage({ onBack, lessons, driveLast, onDriveBackup, correctionCount, onResetCorrections, onReassessAll }) {
   const [rescore, setRescore] = useState("");
@@ -2649,7 +2748,7 @@ function SettingsPage({ onBack, lessons, driveLast, onDriveBackup, correctionCou
     setRescore("시작하는 중…");
     const r = await onReassessAll((n, total) => setRescore(`학생 ${n}/${total}명 매기는 중…`));
     if (r.busy) { setRescore("방금 저장한 레슨을 매기는 중입니다. 잠시 뒤 다시 눌러 주세요."); return; }
-    setRescore(r.failed ? `${r.done}개 완료, ${r.failed}개 실패 — 다시 누르면 이어서 할 수 있습니다.` : `${r.done}개 레슨을 다시 매겼습니다.`);
+    setRescore(r.failed ? `${r.done}개 완료, ${r.failed}개 못 함 — ${r.error}` : `${r.done}개 레슨을 다시 매겼습니다.`);
   };
   const [showFixes, setShowFixes] = useState(false);
   const hints = useMemo(() => buildHints(lessons), [lessons, correctionCount]);
@@ -2722,6 +2821,7 @@ function SettingsPage({ onBack, lessons, driveLast, onDriveBackup, correctionCou
         </a>
         <p className="text-xs text-slate-400 pt-1">주의: 개인용 기기에서만 사용하세요. 키를 넣은 앱을 남과 공유하면 키가 노출될 수 있습니다.</p>
       </div>
+      <UsageCard />
       <div className={card + " p-6 space-y-3"}>
         <div className="font-semibold text-slate-800 flex items-center gap-1.5"><Sparkles size={17} /> 실력 지표 자동 평가</div>
         <p className="text-sm text-slate-500">
