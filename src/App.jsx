@@ -8,8 +8,9 @@ import {
   LayoutDashboard, List, Users, PlusCircle, Upload, Loader2, Download,
   Trash2, Pencil, ChevronLeft, Music4, Save, FileText, PenLine,
   Eraser, RotateCcw, Sparkles, Maximize2, Minimize2,
-  Settings, KeyRound, ExternalLink, CloudUpload,
+  Settings, KeyRound, ExternalLink, CloudUpload, ClipboardList,
 } from "lucide-react";
+import SCORES from "./scores.json";
 
 const SKILL_KEYS = ["리듬", "테크닉", "독보", "표현", "완성도"];
 const SKILL_COLORS = ["#d97706", "#0d9488", "#4f46e5", "#e11d48", "#0891b2"];
@@ -26,9 +27,10 @@ const emptyEntry = () => ({
   content: "",
   homework: "",
   memo: "",
-  skills: { 리듬: 3, 테크닉: 3, 독보: 3, 표현: 3, 완성도: 3 },
+  skills: null,      // judged by the AI after saving (skillsBy: "ai")
   level: "초급",
-  bpm: "",
+  wrist: "",         // wrist-practice tempo: the steady yardstick
+  tempos: [],        // [{ song, bpm }] song/book tempos, only when worth noting
 });
 
 const SAMPLE = () => {
@@ -257,7 +259,7 @@ function correctionsFor(original, saved) {
   });
 }
 
-function buildHints(lessons) {
+function buildHints(lessons, academy = "") {
   const byName = {};
   lessons.forEach(l => {
     const n = (l.student || "").trim();
@@ -279,12 +281,16 @@ function buildHints(lessons) {
       .forEach(s => { freq[s] = (freq[s] || 0) + 1; })));
   const terms = Object.entries(freq).filter(([, c]) => c >= 2).sort((a, b) => b[1] - a[1]).slice(0, 60).map(([s]) => s);
   const corrections = loadCorrections().sort((a, b) => (b.count || 1) - (a.count || 1)).slice(0, 40);
-  return { students, academies, terms, corrections };
+  // the class being written up: its students are the likeliest names on the page
+  const roster = academy ? [...new Set(lessons.filter(l => l.academy === academy).map(l => l.student).filter(Boolean))] : [];
+  return { students, academies, terms, corrections, academy, roster };
 }
 
 function hintsText(h) {
   if (!h) return "";
   const parts = [];
+  if (h.roster && h.roster.length) parts.push(`- 이번 레슨 학원: ${h.academy}. 이 학원 학생: ${h.roster.join(", ")}
+  이름은 먼저 이 명단에서 찾으세요.`);
   if (h.students.length) parts.push(`- 이 강사의 학생(학원): ${h.students.join(", ")}\n  노트의 이름이 이 중 하나와 비슷하게 보이면 목록의 표기를 그대로 쓰세요. 처음 오는 학생일 수도 있으니, 확실히 다르면 억지로 맞추지 마세요.`);
   if (h.academies.length) parts.push(`- 학원 이름: ${h.academies.join(", ")}`);
   if (h.terms.length) parts.push(`- 이 강사가 자주 쓰는 용어·곡·과제 표현: ${h.terms.join(" | ")}\n  흘려 쓴 글씨가 이 표현과 비슷하면 이 표기를 우선하세요.`);
@@ -293,8 +299,106 @@ function hintsText(h) {
   return parts.length ? `\n\n참고 정보 (이 강사의 지난 기록에서 모은 것):\n${parts.join("\n")}` : "";
 }
 
+/* ---------- tempo: wrist practice is the yardstick, song tempos are kept per song ---------- */
+// wrist practice tempo written in a note, e.g. "손목 훈련 Tempo 105→115 / ..." -> 115
+function wristFromText(t) {
+  const s = String(t || "");
+  const i = s.search(/손목\s*(훈련|연습)|hand\s*training/i);
+  if (i < 0) return null;
+  const seg = s.slice(i).split(/\s*[\/,·\n]\s*|\.\s/)[0]
+    .replace(/\(([^)]*)\)/g, (m, x) => (/tempo|템포/i.test(x) ? ` ${x} ` : " ")); // keep "(Tempo 114)", drop "(16Beat)"
+  const nums = (seg.match(/\d{2,3}/g) || []).map(Number).filter(n => n >= 40 && n <= 240);
+  return nums.length ? Math.max(...nums) : null;
+}
+// teacher's entry first, then what the AI found, then the note text itself
+const wristOf = (e) => Number(e.wrist) || Number(e.ai?.wrist) || wristFromText(e.content) || null;
+// "손목 ♩=115 · 붉은 노을 ♩=80" (falls back to the old mixed tempo field)
+const tempoText = (e) => {
+  const w = wristOf(e);
+  const parts = [w ? `손목 ♩=${w}` : "", ...songTemposOf(e).filter(t => t.bpm).map(t => `${t.song} ♩=${t.bpm}`)].filter(Boolean);
+  return parts.length ? parts.join(" · ") : (e.bpm ? `♩=${e.bpm}` : "");
+};
+const songTemposOf = (e) => {
+  const own = (e.tempos || []).filter(t => t.song && Number(t.bpm));
+  return own.length ? own.map(t => ({ song: t.song, bpm: Number(t.bpm), section: t.section || "" }))
+    : (e.ai?.songs || []).filter(t => t.song);
+};
+
+/* ---------- score notes (analysed from the score PDFs on the PC) ---------- */
+const normTitle = (s) => String(s || "").toLowerCase().replace(/\(.*?\)|\[.*?\]/g, "").replace(/[^0-9a-z가-힣]/g, "");
+const SCORE_KEYS = SCORES.map(s => ({ s, k: normTitle(s.title) })).filter(x => x.k.length >= 2);
+// scores whose title appears in the text (or equals a song name)
+function scoresIn(text) {
+  const t = normTitle(text);
+  if (!t) return [];
+  const hits = SCORE_KEYS.filter(x => t.includes(x.k) || (x.k.includes(t) && t.length >= 3));
+  // two arrangements of one song: prefer the artist that is mentioned
+  const lowered = String(text).toLowerCase();
+  const byArtist = hits.filter(x => x.s.artist && lowered.includes(x.s.artist.toLowerCase()));
+  const pick = hits.filter(x => !hits.some(y => y !== x && normTitle(y.s.title) === normTitle(x.s.title)) || byArtist.includes(x) || !byArtist.length);
+  return [...new Map(pick.map(x => [x.s.title + x.s.artist, x.s])).values()];
+}
+const scoreLine = (s) => `${s.title}${s.artist ? " - " + s.artist : ""} (${[s.tempo, s.level].filter(Boolean).join(", ")})`;
+
+const cleanTempos = (arr) => (Array.isArray(arr) ? arr : [])
+  .filter(t => t && t.song && Number(t.bpm)).map(t => ({ song: String(t.song).trim(), bpm: Number(t.bpm) }));
+// a lesson is (re)scored when it is new or what it says has changed
+const needsAssess = (old, e) => !old || !old.skills || old.skillsPending ||
+  ["content", "homework", "memo", "wrist", "date"].some(k => String(old[k] ?? "") !== String(e[k] ?? "")) ||
+  JSON.stringify(old.tempos || []) !== JSON.stringify(e.tempos || []);
+
+/* ---------- skill scores: judged by the AI from the lesson history ---------- */
+const SKILL_RUBRIC = `실력 지표 5가지(각 1~5점)의 기준:
+- 리듬: 다루는 리듬의 난이도(8비트 기초 1~2 → 8비트 변형·필인 3 → 16비트·셔플 4 → 변박·복합 리듬 5)와 박자 안정성
+- 테크닉: 손목 연습 템포가 핵심 지표(♩=60~80 → 1~2, 90~105 → 3, 110~125 → 4, 130 이상 → 5)에 스트로크 종류(Down·Up·Tap·Full, 모울러), 루디먼트, 통증·경직 여부를 반영
+- 독보: 악보 읽기 수준(기초 리듬 읽기 1~2, Benny Greb 등 교재 리딩·곡 리딩 3, 메트로놈 없이 리딩·새 악보 초견 4~5)
+- 표현: 다이내믹·악센트·필인 처리·곡의 분위기 표현
+- 완성도: 곡 진도(구간을 몇 개 마쳤는지, 전곡 완주 여부)와 원곡 템포 대비 연습 템포
+처음 온 학생(OT, 드럼 구조 설명 단계)은 대부분 1~2점입니다. 한 번의 레슨으로 점수가 크게 뛰지 않게, 같은 학생의 앞선 점수에서 0~1점 안에서만 움직이세요(기록에 뚜렷한 근거가 있을 때만 바꾸기). 근거가 없는 항목은 앞선 점수를 그대로 두세요.`;
+
+// returns [{ id, skills, wrist, songs: [{song, section, bpm}], reason }] for the target lessons
+async function assessLessons(history, targetIds) {
+  const want = new Set(targetIds);
+  const lines = history.map(e => {
+    const prev = e.skillsBy === "ai" && !want.has(e.id)
+      ? ` | 앞선 점수: ${SKILL_KEYS.map(k => `${k}${e.skills?.[k] ?? "-"}`).join(" ")}` : "";
+    const own = [e.wrist ? `손목 템포(강사 입력) ${e.wrist}` : "",
+      ...(e.tempos || []).filter(t => t.song).map(t => `${t.song} 템포(강사 입력) ${t.bpm}`)].filter(Boolean).join(", ");
+    return `${want.has(e.id) ? "[평가]" : "[참고]"} id=${e.id} | ${e.date} | 내용: ${e.content || "-"}` +
+      (e.homework ? ` | 과제: ${e.homework}` : "") + (e.memo ? ` | 메모: ${e.memo}` : "") + (own ? ` | ${own}` : "") + prev;
+  }).join("\n");
+  const scores = scoresIn(history.map(e => e.content).join(" "));
+  const prompt = `드럼 강사의 한 학생 레슨 기록입니다(오래된 순). "[평가]" 표시된 레슨마다 그 시점의 실력을 매기고, 기록에서 템포를 정리하세요.
+
+${SKILL_RUBRIC}
+
+템포 정리:
+- wrist: 그 레슨의 손목 연습(손목 훈련) 템포. 여러 개면 도달한 가장 높은 값(예: 105→115 → 115). 손목 연습을 안 했으면 null.
+- songs: 손목 연습이 아닌 곡·교재 연습 템포와 진도. [{"song": 곡 또는 교재 이름(악보 목록에 있으면 그 표기), "section": 연습한 구간(예: "Intro~V", "8page"), 없으면 "", "bpm": 숫자 또는 null}]. 곡을 다루지 않았으면 [].
+- reason: 점수 판단 근거를 한 문장(40자 안팎)으로.
+${scores.length ? `\n이 학생이 연습한 곡의 악보 정보: ${scores.map(scoreLine).join("; ")}\n` : ""}
+기록:
+${lines}
+
+JSON 배열만 출력하세요(설명·마크다운 금지). "[평가]" 레슨마다 객체 하나:
+{"id": "...", "skills": {"리듬":n,"테크닉":n,"독보":n,"표현":n,"완성도":n}, "wrist": 숫자 또는 null, "songs": [...], "reason": "..."}`;
+  const data = await callAnthropic([{ role: "user", content: prompt }], Math.min(16000, 600 + 260 * want.size));
+  const text = data.content.filter(c => c.type === "text").map(c => c.text).join("\n")
+    .replace(/```json/g, "").replace(/```/g, "").trim();
+  const arr = JSON.parse(text.slice(text.indexOf("["), text.lastIndexOf("]") + 1));
+  const c5 = (n) => { const v = Math.round(Number(n)); return v >= 1 && v <= 5 ? v : 3; };
+  return arr.filter(a => a && want.has(a.id)).map(a => ({
+    id: a.id,
+    skills: Object.fromEntries(SKILL_KEYS.map(k => [k, c5(a.skills?.[k])])),
+    wrist: Number(a.wrist) || null,
+    songs: Array.isArray(a.songs) ? a.songs.filter(s => s && s.song)
+      .map(s => ({ song: String(s.song), section: String(s.section || ""), bpm: Number(s.bpm) || null })) : [],
+    reason: String(a.reason || ""),
+  }));
+}
+
 // src is either a File, or { base64, mediaType } (from the drawing canvas)
-async function parseImage(src, hints) {
+async function parseImage(src, hints, single = false) {
   let base64, mediaType;
   if (src && src.base64) {
     base64 = src.base64; mediaType = src.mediaType || "image/png";
@@ -311,7 +415,9 @@ async function parseImage(src, hints) {
     role: "user",
     content: [
       { type: "image", source: { type: "base64", media_type: mediaType, data: base64 } },
-      { type: "text", text: `당신은 드럼 레슨 노트를 정리하는 도우미입니다. 이미지에는 여러 학생의 레슨 기록이 함께 적혀 있을 수 있습니다. 학생(또는 날짜)별로 구분해서, 각 기록을 하나의 객체로 만들어 배열(JSON array)로만 답하세요. 학생이 한 명이면 객체 하나짜리 배열로 답하세요. 설명, 마크다운, 코드블록 금지. 오직 JSON 배열만 출력하세요.
+      { type: "text", text: `당신은 드럼 레슨 노트를 정리하는 도우미입니다. ${single
+        ? "이 이미지는 학생 한 명의 레슨 기록입니다(강사가 학생별로 잘라서 보냈습니다). 객체 하나짜리 배열로 답하세요. 맨 위의 이름이 학생 이름입니다."
+        : "이미지에는 여러 학생의 레슨 기록이 함께 적혀 있을 수 있습니다. 학생(또는 날짜)별로 구분해서, 각 기록을 하나의 객체로 만들어 배열(JSON array)로 답하세요. 학생이 한 명이면 객체 하나짜리 배열로 답하세요."} 설명, 마크다운, 코드블록 금지. 오직 JSON 배열만 출력하세요.
 각 객체 형식:
 {
 "date": "YYYY-MM-DD 형식, 노트에 없으면 빈 문자열",
@@ -320,12 +426,12 @@ async function parseImage(src, hints) {
 "content": "레슨에서 다룬 내용을 노트에 적힌 그대로 빠짐없이 옮겨 적기",
 "homework": "다음 과제 또는 목표를 적힌 그대로",
 "memo": "특이사항/코멘트를 적힌 그대로",
-"skills": {"리듬":1~5, "테크닉":1~5, "독보":1~5, "표현":1~5, "완성도":1~5},
 "level": "초급 또는 중급 또는 고급 중 하나",
-"bpm": 숫자 또는 null
+"wrist": 손목 연습(손목 훈련) 템포 숫자. 여러 개면 도달한 가장 높은 값, 없으면 null,
+"tempos": [{"song": "곡 또는 교재 이름", "bpm": 숫자}] — 손목 연습이 아닌 곡·교재 연습 템포가 적혀 있을 때만, 없으면 []
 }
 중요: 이 기록은 다음 레슨 때 무엇을 했는지 정확히 다시 보기 위한 것입니다. 요약하거나 줄이지 마세요. 노트에 적힌 곡명, 섹션(Intro/Verse/Chorus 등), 마디 번호, 템포와 템포 변화(예: 90→100), 교재 이름·페이지·패턴 번호, 연습 방법, 지적·교정한 점, 화살표나 괄호로 적은 보충 설명까지 모두 옮겨 적으세요. 항목이 여러 개면 " / "로 구분하고, 노트의 순서를 지키세요. 읽기 어려운 글자는 문맥상 가장 그럴듯한 단어로 쓰되 없는 내용을 지어내지 마세요.
-실력을 추정하기 어려우면 3으로 두세요. 여러 학생이 같은 학원/날짜를 공유하면 각 객체에 같은 값을 넣으세요.${hintsText(hints)}` },
+여러 학생이 같은 학원/날짜를 공유하면 각 객체에 같은 값을 넣으세요.${hintsText(hints)}` },
     ],
   }], 4000);
   const text = data.content.filter(c => c.type === "text").map(c => c.text).join("\n")
@@ -410,7 +516,7 @@ function StatCard({ label, value, sub }) {
 export default function App() {
   const [lessons, setLessons] = useState([]);
   const [ready, setReady] = useState(false);
-  const [tab, setTab] = useState("dashboard");
+  const [tab, setTab] = useState("prep");
   const [selStudent, setSelStudent] = useState(null);
   const [editing, setEditing] = useState(null); // entry being added/edited
   const [flt, setFlt] = useState({ academy: "", student: "" });
@@ -509,7 +615,15 @@ export default function App() {
     setBatch([]); setNote(null); setRestored(false);
     setEditing(emptyEntry()); setTab("form");
   };
-  const startEdit = (e) => { setNote(null); setRestored(false); setEditing({ ...e, skills: { ...e.skills } }); setTab("form"); };
+  const startEdit = (e) => {
+    setNote(null); setRestored(false);
+    setEditing({ wrist: "", tempos: [], ...e, skills: e.skills ? { ...e.skills } : null });
+    setTab("form");
+  };
+  const startAddFor = (academy, student) => {
+    setBatch([]); setNote(null); setRestored(false);
+    setEditing({ ...emptyEntry(), academy, student }); setTab("form");
+  };
   // what the AI read for each entry (by id), to learn from the teacher's fixes on save
   const aiRead = useRef({});
   const [correctionCount, setCorrectionCount] = useState(() => loadCorrections().length);
@@ -518,6 +632,62 @@ export default function App() {
     saved.forEach(s => { delete aiRead.current[s.id]; });
     if (pairs.length) setCorrectionCount(recordCorrections(pairs).length);
   };
+  /* ---------- skill scores: the AI judges them from the lesson history ---------- */
+  const lessonsRef = useRef(lessons); lessonsRef.current = lessons;
+  const assessing = useRef(false);
+  const [assessMsg, setAssessMsg] = useState("");
+  // scores the given lessons (default: every lesson waiting for one), student by student
+  const runAssess = async (list = lessonsRef.current, ids = null, onProgress) => {
+    if (!getApiKey()) return { done: 0, failed: 0 };
+    if (assessing.current) return { done: 0, failed: 0, busy: true };
+    lessonsRef.current = list; // the list just committed is newer than the last render
+    const targets = list.filter(l => l.student && (ids ? ids.has(l.id) : l.skillsPending));
+    if (!targets.length) return { done: 0, failed: 0 };
+    assessing.current = true;
+    const groups = {};
+    targets.forEach(t => { (groups[`${t.academy}||${t.student}`] ||= []).push(t.id); });
+    let done = 0, failed = 0, n = 0;
+    for (const [key, tids] of Object.entries(groups)) {
+      onProgress?.(++n, Object.keys(groups).length);
+      const [academy, student] = key.split("||");
+      const hist = lessonsRef.current.filter(l => l.student === student && l.academy === academy)
+        .sort((a, b) => a.date.localeCompare(b.date));
+      // whole history when re-scoring; otherwise the recent lessons around the new ones
+      const first = hist.findIndex(h => tids.includes(h.id));
+      const ctx = ids ? hist : hist.slice(Math.max(0, first - 8));
+      for (let i = 0; i < tids.length; i += 25) {
+        const part = tids.slice(i, i + 25);
+        try {
+          const res = await assessLessons(ctx, part);
+          const byId = Object.fromEntries(res.map(r => [r.id, r]));
+          const at = new Date().toISOString();
+          const next = lessonsRef.current.map(l => {
+            const r = byId[l.id];
+            if (!r) return l;
+            const { skillsPending, ...rest } = l;
+            return { ...rest, skills: r.skills, skillsBy: "ai",
+              ai: { wrist: r.wrist, songs: r.songs, reason: r.reason, at } };
+          });
+          lessonsRef.current = next; setLessons(next); await persist(next);
+          // later lessons in the same window see the fresh scores as "앞선 점수"
+          ctx.forEach((w, j) => { if (byId[w.id]) ctx[j] = next.find(x => x.id === w.id); });
+          done += res.length; failed += part.length - res.length;
+        } catch (e) {
+          failed += part.length;
+          if (e && e.code === "NO_API_KEY") break;
+        }
+      }
+    }
+    assessing.current = false;
+    return { done, failed };
+  };
+  // lessons saved offline (or before a key was set) are scored the next time the app is open
+  useEffect(() => {
+    if (!ready) return;
+    const t = setTimeout(() => runAssess(), 4000);
+    return () => clearTimeout(t);
+  }, [ready]);
+
   const savingRef = useRef(false);
   const saveEntry = async () => {
     if (!editing.student.trim()) { alert("학생 이름을 입력하세요."); return; }
@@ -525,12 +695,15 @@ export default function App() {
     if (savingRef.current) return;
     savingRef.current = true;
     const noteId = await storeNote();
-    const entry = noteId ? { ...editing, noteId } : editing;
+    const old = lessons.find(l => l.id === editing.id);
+    const entry = needsAssess(old, editing)
+      ? { ...editing, ...(noteId ? { noteId } : {}), skillsPending: true }
+      : { ...editing, ...(noteId ? { noteId } : {}) };
     learnFrom([entry]);
-    const exists = lessons.some(l => l.id === entry.id);
-    const next = exists ? lessons.map(l => l.id === entry.id ? entry : l)
-                        : [...lessons, entry];
+    const next = old ? lessons.map(l => l.id === entry.id ? entry : l)
+                     : [...lessons, entry];
     commit(next);
+    runAssess(next);
     clearDraft(); setNote(null); setRestored(false);
     setEditing(null); setTab("list");
     savingRef.current = false;
@@ -607,22 +780,51 @@ export default function App() {
     homework: p.homework || "",
     memo: p.memo || "",
     level: LEVELS.includes(p.level) ? p.level : "초급",
-    bpm: p.bpm ?? "",
-    skills: {
-      리듬: clamp(p.skills?.리듬), 테크닉: clamp(p.skills?.테크닉),
-      독보: clamp(p.skills?.독보), 표현: clamp(p.skills?.표현), 완성도: clamp(p.skills?.완성도),
-    },
+    skills: null,
+    wrist: Number(p.wrist) || "",
+    tempos: cleanTempos(p.tempos),
   });
+
+  // handwriting split with "다음 학생": each piece is one student, read separately (never merged)
+  const parseSegments = async (base64, segments, splits) => {
+    setParsing(true); setParseErr("");
+    setNote({ src: `data:image/png;base64,${base64}`, kind: "draw", splits });
+    const base = editing || emptyEntry();
+    try {
+      const hints = buildHints(lessons, base.academy);
+      const results = await Promise.all(segments.map(seg =>
+        parseImage({ base64: seg.split(",")[1], mediaType: "image/png" }, hints, true)
+          .then(arr => arr[0] || {}).catch(() => null)));
+      if (results.every(r => r === null)) throw new Error("all failed");
+      const date = results.find(r => r?.date)?.date || base.date || todayLocal();
+      const academy = base.academy || results.find(r => r?.academy)?.academy || "";
+      const original = (p) => Object.fromEntries(CORRECTION_FIELDS.map(f => [f, String(p?.[f] ?? "").trim()]));
+      const entries = results.map((r, i) => {
+        const e = { ...normalize(r || {}), date, academy, segNote: segments[i] };
+        if (i === 0 && base.student && !e.student) e.student = base.student;
+        if (r) aiRead.current[e.id] = original(r);
+        return e;
+      });
+      setBatch(entries); setEditing(null); setTab("batch");
+      if (results.some(r => r === null))
+        alert("일부 학생의 필기를 읽지 못했습니다. 빈 칸으로 둔 학생은 필기를 보며 직접 채워 주세요.");
+    } catch (e) {
+      setParseErr(e && e.code === "NO_API_KEY"
+        ? "AI 자동 인식을 쓰려면 먼저 오른쪽 위 '설정'에서 Anthropic API 키를 입력하세요."
+        : "필기를 읽지 못했습니다. 잠시 뒤 다시 시도하거나 아래에 직접 입력하세요.");
+    }
+    setParsing(false);
+  };
 
   const applyParse = async (src, failMsg) => {
     setParsing(true); setParseErr("");
-    if (src && src.base64) setNote({ src: `data:${src.mediaType || "image/png"};base64,${src.base64}`, kind: "draw" });
+    if (src && src.base64) setNote({ ...(noteRef.current || {}), src: `data:${src.mediaType || "image/png"};base64,${src.base64}`, kind: "draw" });
     else {
       try { setNote({ src: await compressNote(await blobToDataUrl(src), "photo"), kind: "photo" }); }
       catch { setNote(null); }
     }
     try {
-      const arr = await parseImage(src, buildHints(lessons));
+      const arr = await parseImage(src, buildHints(lessons, (editing || {}).academy));
       const original = (p) => Object.fromEntries(CORRECTION_FIELDS.map(f => [f, String(p?.[f] ?? "").trim()]));
       if (arr.length > 1) {
         const entries = arr.map(normalize);
@@ -642,11 +844,8 @@ export default function App() {
           homework: p.homework || cur.homework,
           memo: p.memo || cur.memo,
           level: LEVELS.includes(p.level) ? p.level : cur.level,
-          bpm: p.bpm ?? cur.bpm,
-          skills: {
-            리듬: clamp(p.skills?.리듬), 테크닉: clamp(p.skills?.테크닉),
-            독보: clamp(p.skills?.독보), 표현: clamp(p.skills?.표현), 완성도: clamp(p.skills?.완성도),
-          },
+          wrist: Number(p.wrist) || cur.wrist || "",
+          tempos: cleanTempos(p.tempos).length ? cleanTempos(p.tempos) : (cur.tempos || []),
         }));
       }
     } catch (e) {
@@ -660,7 +859,8 @@ export default function App() {
     if (!file) return;
     applyParse(file, "사진에서 내용을 읽지 못했습니다. 더 선명한 사진으로 다시 시도하거나 아래에 직접 입력하세요.");
   };
-  const onDrawing = (base64) => {
+  const onDrawing = (base64, segments, splits) => {
+    if (segments && segments.length > 1) return parseSegments(base64, segments, splits);
     applyParse({ base64, mediaType: "image/png" },
       "필기를 읽지 못했습니다. 더 또렷하게 다시 쓰거나 아래에 직접 입력하세요.");
   };
@@ -670,10 +870,24 @@ export default function App() {
     if (!valid.length) { alert("저장할 항목이 없습니다. 학생 이름과 날짜를 확인하세요."); return; }
     if (savingRef.current) return;
     savingRef.current = true;
-    const noteId = await storeNote();
-    const saved = noteId ? valid.map(b => ({ ...b, noteId })) : valid;
+    // a note read piece by piece ("다음 학생") gives each student their own piece
+    const shared = valid.some(b => !b.segNote) ? await storeNote() : null;
+    const saved = [];
+    for (const { segNote, ...b } of valid) {
+      let noteId = shared;
+      if (segNote) {
+        try {
+          const data = await compressNote(segNote, "draw");
+          noteId = crypto.randomUUID();
+          await idbPut("notes", noteId, { id: noteId, data, kind: "draw", at: new Date().toISOString() });
+        } catch { noteId = shared; }
+      }
+      saved.push({ ...b, ...(noteId ? { noteId } : {}), skillsPending: true });
+    }
     learnFrom(saved);
-    commit([...lessons, ...saved]);
+    const next = [...lessons, ...saved];
+    commit(next);
+    runAssess(next);
     clearDraft(); setRestored(false);
     setBatch([]); setNote(null); setTab("list");
     savingRef.current = false;
@@ -688,10 +902,11 @@ export default function App() {
   /* ---------- backup / restore ---------- */
   const buildJSON = () => JSON.stringify(withCorrections(lessons), null, 2);
   const buildCSV = () => {
-    const head = ["날짜","학원","학생","레슨내용","다음과제","메모",...SKILL_KEYS,"레벨","BPM"];
+    const head = ["날짜","학원","학생","레슨내용","다음과제","메모",...SKILL_KEYS,"레벨","손목템포","곡템포","예전BPM"];
     const rows = lessons.map(l => [
       l.date, l.academy, l.student, l.content, l.homework, l.memo,
-      ...SKILL_KEYS.map(k => l.skills?.[k] ?? ""), l.level, l.bpm ?? "",
+      ...SKILL_KEYS.map(k => l.skills?.[k] ?? ""), l.level, wristOf(l) ?? "",
+      songTemposOf(l).filter(t => t.bpm).map(t => `${t.song} ${t.bpm}`).join(" / "), l.bpm ?? "",
     ].map(c => `"${String(c ?? "").replace(/"/g, '""')}"`).join(","));
     return "﻿" + [head.join(","), ...rows].join("\n");
   };
@@ -741,6 +956,7 @@ export default function App() {
   );
 
   const NAV = [
+    { k: "prep", label: "수업 준비", icon: ClipboardList },
     { k: "dashboard", label: "지표", icon: LayoutDashboard },
     { k: "list", label: "전체 기록", icon: List },
     { k: "students", label: "학생별", icon: Users },
@@ -819,7 +1035,7 @@ export default function App() {
             <button onClick={() => setRestored(false)} className="ml-auto text-xs underline">닫기</button>
           </div>
         )}
-        {lessons.length === 0 && ["dashboard", "list", "students", "report"].includes(tab) && (
+        {lessons.length === 0 && ["prep", "dashboard", "list", "students", "report"].includes(tab) && (
           <div className={card + " p-10 text-center"}>
             <div className="text-slate-800 font-semibold text-lg">아직 기록이 없습니다</div>
             <p className="text-slate-500 mt-1 text-sm">레슨 노트 사진을 올려 자동으로 정리하거나, 예시 데이터로 먼저 둘러보세요.</p>
@@ -830,6 +1046,8 @@ export default function App() {
           </div>
         )}
 
+        {tab === "prep" && lessons.length > 0 &&
+          <PrepView students={students} onStart={startAddFor} />}
         {tab === "dashboard" && lessons.length > 0 &&
           <Dashboard lessons={lessons} students={students} />}
         {tab === "list" && lessons.length > 0 &&
@@ -839,7 +1057,8 @@ export default function App() {
           <StudentGrid students={students} onOpen={setSelStudent} />}
         {tab === "students" && selStudent &&
           <StudentDetail s={students.find(x => x.student === selStudent.student && x.academy === selStudent.academy)}
-            onBack={() => setSelStudent(null)} onEdit={startEdit} onDelete={removeEntry} />}
+            onBack={() => setSelStudent(null)} onEdit={startEdit} onDelete={removeEntry}
+            onReassess={(ids) => runAssess(lessonsRef.current, new Set(ids))} />}
         {tab === "report" && lessons.length > 0 &&
           <MonthlyReport lessons={lessons} students={students} />}
         {tab === "batch" &&
@@ -853,7 +1072,7 @@ export default function App() {
         {tab === "form" && editing &&
           <EntryForm editing={editing} setEditing={setEditing} onSave={saveEntry}
             onToBatch={lessons.some(l => l.id === editing.id) ? null : formToBatch}
-            onNoteSnapshot={(src) => setNote(src ? { src, kind: "draw" } : null)}
+            onNoteSnapshot={(src, splits) => setNote(src ? { src, kind: "draw", splits } : null)}
             note={note} padFlush={padFlush} restored={restored}
             onCancel={() => {
               const isNew = !lessons.some(l => l.id === editing.id);
@@ -868,6 +1087,7 @@ export default function App() {
           <SettingsPage onBack={() => setTab("dashboard")}
             lessons={lessons} driveLast={driveLast} onDriveBackup={backupToDrive}
             correctionCount={correctionCount}
+            onReassessAll={(prog) => runAssess(lessonsRef.current, new Set(lessonsRef.current.map(l => l.id)), prog)}
             onResetCorrections={() => { lsSet(CORRECTIONS_STORAGE, ""); setCorrectionCount(0); scheduleDrive(lessons); }} />}
         {tab === "data" &&
           <DataPage
@@ -1069,14 +1289,16 @@ function MonthlyReport({ lessons, students }) {
     rows.forEach(l => { (m[l.student] ||= []).push(l); });
     return Object.entries(m).map(([student, es]) => {
       const sorted = [...es].sort((a, b) => a.date.localeCompare(b.date));
+      const sc = sorted.filter(x => x.skills && !x.skillsPending);
       const growth = SKILL_KEYS.map(k => {
-        const f = sorted[0].skills?.[k] ?? 0, la = sorted[sorted.length - 1].skills?.[k] ?? 0;
+        const f = sc[0]?.skills?.[k] ?? 0, la = sc[sc.length - 1]?.skills?.[k] ?? 0;
         return { k, delta: +(la - f) };
       });
+      const wr = sorted.map(wristOf).filter(Boolean);
       return {
         student, academy: es[0].academy, count: es.length,
         level: sorted[sorted.length - 1].level, growth,
-        bpmFrom: sorted.find(x => x.bpm)?.bpm, bpmTo: [...sorted].reverse().find(x => x.bpm)?.bpm,
+        bpmFrom: wr[0], bpmTo: wr[wr.length - 1],
       };
     }).sort((a, b) => b.count - a.count);
   }, [rows]);
@@ -1091,7 +1313,7 @@ function MonthlyReport({ lessons, students }) {
     const facts = byStudent.map(s =>
       `- ${s.student}(${s.academy||"학원미정"}, ${s.count}회, 레벨 ${s.level}): ` +
       s.growth.map(g => `${g.k} ${g.delta >= 0 ? "+" : ""}${g.delta}`).join(", ") +
-      (s.bpmFrom && s.bpmTo ? `, 템포 ${s.bpmFrom}→${s.bpmTo}` : "")).join("\n");
+      (s.bpmFrom && s.bpmTo ? `, 손목 연습 템포 ${s.bpmFrom}→${s.bpmTo}` : "")).join("\n");
     const prompt =
       `${month} 드럼 레슨 월별 리포트를 작성해 주세요. 아래는 학생별 집계입니다(실력은 1~5점 변화량).\n\n${facts}\n\n` +
       "학원 원장이나 학부모가 읽을 수 있는 자연스러운 한국어 문단으로, 이번 달 총평, 성장이 두드러진 학생, 관심이 필요한 학생, 다음 달 지도 방향을 3~4문단으로 정리해 주세요. 마크다운 기호 없이 문단으로만 쓰세요.";
@@ -1111,7 +1333,7 @@ function MonthlyReport({ lessons, students }) {
     byStudent.forEach(s => {
       lines.push(`■ ${s.student} (${s.academy}) — ${s.count}회, 레벨 ${s.level}`);
       lines.push("  실력변화: " + s.growth.map(g => `${g.k} ${g.delta >= 0 ? "+" : ""}${g.delta}`).join(", ")
-        + (s.bpmFrom && s.bpmTo ? ` · 템포 ${s.bpmFrom}→${s.bpmTo}` : ""));
+        + (s.bpmFrom && s.bpmTo ? ` · 손목 템포 ${s.bpmFrom}→${s.bpmTo}` : ""));
     });
     if (aiText) { lines.push("", "총평", aiText); }
     navigator.clipboard.writeText(lines.join("\n"));
@@ -1156,6 +1378,8 @@ function MonthlyReport({ lessons, students }) {
         </ResponsiveContainer>
       </div>
 
+      <Settlement rows={rows} month={month} />
+
       {aiText && (
         <div className={card + " p-5"}>
           <h3 className="font-semibold text-slate-700 mb-2 flex items-center gap-1.5"><Sparkles size={15} className="text-amber-500" /> 이번 달 총평</h3>
@@ -1173,7 +1397,7 @@ function MonthlyReport({ lessons, students }) {
                 <span className="text-xs text-slate-400">{s.academy}</span>
                 <LevelPill level={s.level} />
                 <span className="text-xs text-slate-400">{s.count}회</span>
-                {s.bpmFrom && s.bpmTo && <span className="text-xs text-amber-600">♩ {s.bpmFrom}→{s.bpmTo}</span>}
+                {s.bpmFrom && s.bpmTo && <span className="text-xs text-amber-600">손목 ♩ {s.bpmFrom}→{s.bpmTo}</span>}
               </div>
               <div className="flex gap-1.5 mt-2 flex-wrap">
                 {s.growth.map(g => (
@@ -1186,6 +1410,69 @@ function MonthlyReport({ lessons, students }) {
             </div>
           ))}
         </div>
+      </div>
+    </div>
+  );
+}
+
+/* ================= Per-academy settlement for a month ================= */
+function Settlement({ rows, month }) {
+  const [copied, setCopied] = useState(false);
+  const byAc = useMemo(() => {
+    const m = {};
+    rows.forEach(l => {
+      const a = l.academy || "학원 미정";
+      (m[a] ||= { academy: a, lessons: 0, days: new Set(), students: {} });
+      m[a].lessons++; m[a].days.add(l.date);
+      m[a].students[l.student] = (m[a].students[l.student] || 0) + 1;
+    });
+    return Object.values(m).map(x => ({ ...x, days: [...x.days].sort() })).sort((a, b) => b.lessons - a.lessons);
+  }, [rows]);
+  const md = (d) => `${Number(d.slice(5, 7))}/${Number(d.slice(8))}`;
+  const copy = () => {
+    const out = [`${month} 학원별 레슨 정산`, ""];
+    byAc.forEach(a => {
+      out.push(`■ ${a.academy} — 출강 ${a.days.length}일 · 레슨 ${a.lessons}회 · 학생 ${Object.keys(a.students).length}명`);
+      out.push(`  출강일: ${a.days.map(md).join(", ")}`);
+      out.push(`  학생별: ${Object.entries(a.students).sort((x, y) => y[1] - x[1]).map(([n, c]) => `${n} ${c}회`).join(", ")}`);
+    });
+    navigator.clipboard.writeText(out.join("\n"));
+    setCopied(true); setTimeout(() => setCopied(false), 1500);
+  };
+  return (
+    <div className={card + " p-5"}>
+      <div className="flex items-center mb-3">
+        <h3 className="font-semibold text-slate-700 mr-auto">학원별 정산</h3>
+        <button onClick={copy} className="px-3 py-1.5 rounded-lg border border-slate-300 text-sm">{copied ? "복사됨!" : "정산표 복사"}</button>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead><tr className="text-left text-slate-400 border-b border-slate-200">
+            <th className="py-2 pr-3 font-medium">학원</th><th className="py-2 pr-3 font-medium text-right">출강일</th>
+            <th className="py-2 pr-3 font-medium text-right">레슨</th><th className="py-2 pr-3 font-medium text-right">학생</th>
+            <th className="py-2 font-medium">날짜 · 학생별 횟수</th>
+          </tr></thead>
+          <tbody>
+            {byAc.map(a => (
+              <tr key={a.academy} className="border-b border-slate-100 align-top">
+                <td className="py-2.5 pr-3 font-medium whitespace-nowrap">{a.academy}</td>
+                <td className="py-2.5 pr-3 text-right tabular-nums">{a.days.length}일</td>
+                <td className="py-2.5 pr-3 text-right tabular-nums">{a.lessons}회</td>
+                <td className="py-2.5 pr-3 text-right tabular-nums">{Object.keys(a.students).length}명</td>
+                <td className="py-2.5 text-xs text-slate-500">
+                  <div>{a.days.map(md).join(", ")}</div>
+                  <div className="mt-0.5">{Object.entries(a.students).sort((x, y) => y[1] - x[1]).map(([n, c]) => `${n} ${c}`).join(" · ")}</div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+          <tfoot><tr className="font-semibold">
+            <td className="py-2.5 pr-3">합계</td>
+            <td className="py-2.5 pr-3 text-right tabular-nums">{byAc.reduce((n, a) => n + a.days.length, 0)}일</td>
+            <td className="py-2.5 pr-3 text-right tabular-nums">{rows.length}회</td>
+            <td className="py-2.5 pr-3 text-right tabular-nums">{byAc.reduce((n, a) => n + Object.keys(a.students).length, 0)}명</td><td />
+          </tr></tfoot>
+        </table>
       </div>
     </div>
   );
@@ -1266,7 +1553,8 @@ function StudentGrid({ students, onOpen }) {
             <div className="flex items-baseline gap-1 mt-3">
               <span className="text-2xl font-bold tabular-nums text-slate-700">{s.count}</span>
               <span className="text-xs text-slate-400">회 레슨</span>
-              {latest?.bpm && <span className="ml-auto text-xs text-slate-400">최근 ♩={latest.bpm}</span>}
+              {(() => { const w = [...s.entries].reverse().map(wristOf).find(Boolean);
+                return w ? <span className="ml-auto text-xs text-slate-400">손목 ♩={w}</span> : null; })()}
             </div>
             <div className="text-xs text-slate-400 mt-1 truncate">최근: {latest?.content}</div>
           </button>
@@ -1277,13 +1565,22 @@ function StudentGrid({ students, onOpen }) {
 }
 
 /* ================= Student detail ================= */
-function StudentDetail({ s, onBack, onEdit, onDelete }) {
+function StudentDetail({ s, onBack, onEdit, onDelete, onReassess }) {
+  const [busy, setBusy] = useState("");
   if (!s) return null;
-  const trend = s.entries.map(e => ({
-    date: e.date.slice(5), ...e.skills, bpm: Number(e.bpm) || null,
-  }));
-  const latest = s.entries[s.entries.length - 1];
+  const scored = s.entries.filter(e => e.skills && !e.skillsPending);
+  const trend = scored.map(e => ({ date: e.date.slice(5), ...e.skills }));
+  const wristTrend = s.entries.map(e => ({ date: e.date.slice(5), wrist: wristOf(e) })).filter(t => t.wrist);
+  const latest = scored[scored.length - 1] || s.entries[s.entries.length - 1];
   const radar = SKILL_KEYS.map(k => ({ skill: k, value: latest.skills?.[k] ?? 0 }));
+  const notAi = s.entries.filter(e => e.skillsBy !== "ai").length;
+  const reassess = async () => {
+    if (!getApiKey()) { alert("설정에서 Anthropic API 키를 먼저 입력하세요."); return; }
+    setBusy("매기는 중…");
+    const r = await onReassess(s.entries.map(e => e.id));
+    setBusy("");
+    alert(r.failed ? `${r.done}개를 매겼고 ${r.failed}개는 실패했습니다. 잠시 뒤 다시 시도하세요.` : `${r.done}개 레슨의 실력 지표를 다시 매겼습니다.`);
+  };
 
   return (
     <div className="space-y-5">
@@ -1294,7 +1591,13 @@ function StudentDetail({ s, onBack, onEdit, onDelete }) {
         <h2 className="text-2xl font-bold text-slate-800">{s.student}</h2>
         <LevelPill level={s.level} />
         <span className="text-slate-400 text-sm">{s.academy} · 총 {s.count}회</span>
+        <button onClick={reassess} disabled={!!busy}
+          className="ml-auto text-xs px-3 py-2 rounded-lg border border-slate-300 bg-white flex items-center gap-1.5 disabled:opacity-50">
+          {busy ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} className="text-amber-500" />}
+          {busy || `AI로 실력 지표 다시 매기기${notAi ? ` (직접 입력 ${notAi}개 포함)` : ""}`}
+        </button>
       </div>
+      {latest?.ai?.reason && <div className="text-xs text-slate-500 -mt-3">최근 평가 근거: {latest.ai.reason}</div>}
 
       <div className="grid md:grid-cols-2 gap-5">
         <div className={card + " p-5"}>
@@ -1324,17 +1627,23 @@ function StudentDetail({ s, onBack, onEdit, onDelete }) {
       </div>
 
       <div className={card + " p-5"}>
-        <h3 className="font-semibold text-slate-700 mb-3">템포(BPM) 성장</h3>
-        <ResponsiveContainer width="100%" height={200}>
-          <LineChart data={trend.filter(t => t.bpm)}>
-            <CartesianGrid strokeDasharray="3 3" stroke="#eee" />
-            <XAxis dataKey="date" tick={{ fontSize: 12 }} />
-            <YAxis tick={{ fontSize: 12 }} />
-            <Tooltip />
-            <Line dataKey="bpm" stroke="#d97706" strokeWidth={2} dot={{ r: 3 }} />
-          </LineChart>
-        </ResponsiveContainer>
+        <h3 className="font-semibold text-slate-700 mb-1">손목 연습 템포</h3>
+        <p className="text-xs text-slate-400 mb-3">매 레슨 하는 손목 연습의 템포로 기본기 성장을 봅니다. 곡 템포는 아래 곡 진도표에 따로 모읍니다.</p>
+        {wristTrend.length ? (
+          <ResponsiveContainer width="100%" height={200}>
+            <LineChart data={wristTrend}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#eee" />
+              <XAxis dataKey="date" tick={{ fontSize: 12 }} />
+              <YAxis domain={["dataMin - 10", "dataMax + 10"]} tick={{ fontSize: 12 }} />
+              <Tooltip formatter={v => [`♩=${v}`, "손목"]} />
+              <Line dataKey="wrist" stroke="#d97706" strokeWidth={2} dot={{ r: 3 }} />
+            </LineChart>
+          </ResponsiveContainer>
+        ) : <div className="text-sm text-slate-400">손목 연습 기록이 아직 없습니다.</div>}
       </div>
+
+      <SongProgress entries={s.entries} />
+      <FeedbackBox s={s} />
 
       <div className={card + " p-5"}>
         <h3 className="font-semibold text-slate-700 mb-3">레슨 기록</h3>
@@ -1343,7 +1652,7 @@ function StudentDetail({ s, onBack, onEdit, onDelete }) {
             <div key={e.id} className="border-l-2 border-amber-300 pl-3 py-1 group">
               <div className="flex items-center gap-2">
                 <span className="text-sm font-medium tabular-nums text-slate-500">{e.date}</span>
-                {e.bpm && <span className="text-xs text-slate-400">♩={e.bpm}</span>}
+                {tempoText(e) && <span className="text-xs text-slate-400">{tempoText(e)}</span>}
                 <div className="ml-auto opacity-0 group-hover:opacity-100 transition">
                   <button onClick={() => onEdit(e)} className="p-1 text-slate-400 hover:text-amber-600"><Pencil size={14} /></button>
                   <button onClick={() => onDelete(e.id)} className="p-1 text-slate-400 hover:text-rose-600"><Trash2 size={14} /></button>
@@ -1352,9 +1661,175 @@ function StudentDetail({ s, onBack, onEdit, onDelete }) {
               <div className="text-sm text-slate-700 mt-0.5">{e.content}</div>
               {e.homework && <div className="text-xs text-teal-700 mt-0.5">다음 과제 · {e.homework}</div>}
               {e.memo && <div className="text-xs text-slate-400 mt-0.5">{e.memo}</div>}
+              {e.skills && !e.skillsPending && <div className="mt-1"><SkillChips skills={e.skills} /></div>}
+              {e.noteId && <NoteView key={e.noteId} noteId={e.noteId} />}
             </div>
           ))}
         </div>
+      </div>
+    </div>
+  );
+}
+
+
+/* ================= Song progress (per student) ================= */
+function SongProgress({ entries }) {
+  const songs = useMemo(() => {
+    const m = new Map();
+    entries.forEach(e => songTemposOf(e).forEach(t => {
+      const k = normTitle(t.song);
+      if (!k) return;
+      if (!m.has(k)) m.set(k, { name: t.song, rows: [] });
+      m.get(k).rows.push({ date: e.date, section: t.section || "", bpm: Number(t.bpm) || null });
+    }));
+    return [...m.values()].sort((a, b) => b.rows[b.rows.length - 1].date.localeCompare(a.rows[a.rows.length - 1].date));
+  }, [entries]);
+  if (!songs.length) return null;
+  return (
+    <div className={card + " p-5"}>
+      <h3 className="font-semibold text-slate-700 mb-1">곡 진도표</h3>
+      <p className="text-xs text-slate-400 mb-3">곡·교재별로 연습한 구간과 템포를 날짜순으로 모았습니다. 악보 분석이 있는 곡은 원곡 템포와 비교합니다.</p>
+      <div className="space-y-3">
+        {songs.map(sg => {
+          const sc = scoresIn(sg.name)[0];
+          const orig = sc && Number(String(sc.tempo).match(/\d+/)?.[0]);
+          const lastBpm = [...sg.rows].reverse().find(r => r.bpm)?.bpm;
+          const pts = sg.rows.filter(r => r.bpm);
+          return (
+            <div key={sg.name} className="border border-slate-100 rounded-xl p-3">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-semibold text-slate-800">{sg.name}</span>
+                {sc && <span className="text-xs text-indigo-600">{sc.artist} · 원곡 {sc.tempo} · {sc.level}</span>}
+                {orig && lastBpm && (
+                  <span className="ml-auto text-xs font-medium text-amber-700">현재 ♩={lastBpm} · 원곡의 {Math.round(lastBpm / orig * 100)}%</span>
+                )}
+              </div>
+              {orig && lastBpm && (
+                <div className="h-1.5 rounded-full bg-slate-100 mt-2 overflow-hidden">
+                  <div className="h-full bg-amber-400" style={{ width: `${Math.min(100, lastBpm / orig * 100)}%` }} />
+                </div>
+              )}
+              <div className="flex flex-wrap gap-1.5 mt-2">
+                {sg.rows.map((r, i) => (
+                  <span key={i} className="text-xs px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200 text-slate-600">
+                    {r.date.slice(5)}{r.section ? ` ${r.section}` : ""}{r.bpm ? ` ♩=${r.bpm}` : ""}
+                  </span>
+                ))}
+              </div>
+              {pts.length >= 2 && (
+                <ResponsiveContainer width="100%" height={110}>
+                  <LineChart data={pts.map(r => ({ date: r.date.slice(5), bpm: r.bpm }))} margin={{ top: 8, right: 8, left: -20 }}>
+                    <XAxis dataKey="date" tick={{ fontSize: 10 }} />
+                    <YAxis domain={["dataMin - 10", orig ? Math.max(orig, 0) + 5 : "dataMax + 10"]} tick={{ fontSize: 10 }} />
+                    <Tooltip formatter={v => [`♩=${v}`, sg.name]} />
+                    <Line dataKey="bpm" stroke="#4f46e5" strokeWidth={2} dot={{ r: 2 }} />
+                  </LineChart>
+                </ResponsiveContainer>
+              )}
+              {sc && <details className="mt-1"><summary className="text-xs text-indigo-700 cursor-pointer">악보 지도 포인트</summary><ScoreCard sc={sc} /></details>}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/* ================= Feedback message for the student / parents ================= */
+function FeedbackBox({ s }) {
+  const months = [...new Set(s.entries.map(e => e.date.slice(0, 7)))].sort().reverse();
+  const [month, setMonth] = useState(months[0]);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const write = async () => {
+    setBusy(true); setText("");
+    const es = s.entries.filter(e => e.date.startsWith(month));
+    const before = s.entries.filter(e => e.date < month);
+    const lines = es.map(e => `- ${e.date}: ${e.content}${e.homework ? ` (과제: ${e.homework})` : ""}${tempoText(e) ? ` [${tempoText(e)}]` : ""}${e.memo ? ` / 메모: ${e.memo}` : ""}`).join("\n");
+    const w0 = [...before].reverse().map(wristOf).find(Boolean), w1 = [...es].reverse().map(wristOf).find(Boolean);
+    const prompt = `드럼 강사가 학생(또는 학부모)에게 보낼 ${month.replace("-", "년 ")}월 레슨 피드백 메시지를 써 주세요.
+학생: ${s.student} (${s.academy}), 이번 달 ${es.length}회 레슨${w0 && w1 ? `, 손목 연습 템포 ${w0} → ${w1}` : w1 ? `, 손목 연습 템포 ${w1}` : ""}
+이번 달 기록:
+${lines}
+
+조건: 카카오톡으로 바로 보낼 수 있는 따뜻한 존댓말, 5~7문장. 이번 달 실제로 한 곡·구간·템포 변화를 구체적으로 칭찬하고, 다음 달 목표와 집에서 해 볼 짧은 연습 한 가지를 넣으세요. 기록에 없는 내용은 지어내지 말고, 마크다운이나 이모지 없이 본문만 쓰세요. 첫 줄은 "안녕하세요, ${s.student} 학생 드럼 레슨 강사입니다."로 시작하세요.`;
+    try {
+      const data = await callAnthropic([{ role: "user", content: prompt }], 1200);
+      setText(data.content.filter(c => c.type === "text").map(c => c.text).join("\n").trim());
+    } catch (e) {
+      setText(e && e.code === "NO_API_KEY" ? "설정에서 Anthropic API 키를 먼저 입력하세요." : "문구를 만들지 못했습니다. 잠시 뒤 다시 시도하세요.");
+    }
+    setBusy(false);
+  };
+  return (
+    <div className={card + " p-5"}>
+      <div className="flex items-center gap-2 flex-wrap">
+        <h3 className="font-semibold text-slate-700 mr-auto">월간 피드백 문구</h3>
+        <select className="border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm bg-white" value={month} onChange={e => { setMonth(e.target.value); setText(""); }}>
+          {months.map(m => <option key={m} value={m}>{m}</option>)}
+        </select>
+        <button onClick={write} disabled={busy}
+          className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-sm flex items-center gap-1.5 disabled:opacity-50">
+          {busy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />} {busy ? "쓰는 중…" : "문구 만들기"}
+        </button>
+      </div>
+      {text && (
+        <>
+          <textarea className="mt-3 w-full border border-slate-200 rounded-lg p-3 text-sm leading-relaxed" rows={8} value={text} onChange={e => setText(e.target.value)} />
+          <button onClick={() => { navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1500); }}
+            className="mt-2 px-3 py-1.5 rounded-lg border border-slate-300 text-sm">{copied ? "복사됨!" : "복사"}</button>
+        </>
+      )}
+    </div>
+  );
+}
+
+/* ================= Class prep: what to pick up today ================= */
+function PrepView({ students, onStart }) {
+  const academyOpts = recentAcademies(students);
+  const [academy, setAcademy] = useState(academyOpts[0] || "");
+  const today = new Date();
+  const daysAgo = (d) => Math.round((today - new Date(d + "T00:00:00")) / 86400000);
+  const list = students.filter(s => s.academy === academy)
+    .sort((a, b) => b.entries[b.entries.length - 1].date.localeCompare(a.entries[a.entries.length - 1].date));
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center gap-2 flex-wrap">
+        <select className="border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white" value={academy} onChange={e => setAcademy(e.target.value)}>
+          {academyOpts.map(a => <option key={a} value={a}>{a}</option>)}
+        </select>
+        <span className="text-sm text-slate-400">학생 {list.length}명 · 최근에 온 순서</span>
+      </div>
+      <div className="grid md:grid-cols-2 gap-3">
+        {list.map(s => {
+          const last = s.entries[s.entries.length - 1];
+          const wr = s.entries.map(wristOf).filter(Boolean).slice(-4);
+          const recentSongs = [...new Map(s.entries.slice(-3).flatMap(songTemposOf).map(t => [normTitle(t.song), t])).values()];
+          return (
+            <div key={s.student} className={card + " p-4 space-y-2"}>
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-slate-800 text-lg">{s.student}</span>
+                <LevelPill level={s.level} />
+                <span className="text-xs text-slate-400">{s.count}회</span>
+                <span className="ml-auto text-xs text-slate-500">지난 레슨 {last.date.slice(5)} ({daysAgo(last.date)}일 전)</span>
+              </div>
+              {last.homework && <div className="rounded-lg bg-teal-50 border border-teal-100 px-3 py-2 text-sm text-teal-800"><b>지난 과제</b> · {last.homework}</div>}
+              <div className="text-sm text-slate-600"><span className="text-xs text-slate-400">지난 내용 · </span>{last.content || "-"}</div>
+              {last.memo && <div className="text-xs text-slate-500">메모 · {last.memo}</div>}
+              <div className="flex flex-wrap gap-1.5 text-xs">
+                {wr.length > 0 && <span className="px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800">손목 ♩ {wr.join("→")}</span>}
+                {recentSongs.map(t => <span key={t.song} className="px-2 py-0.5 rounded-md bg-indigo-50 border border-indigo-100 text-indigo-700">{t.song}{t.section ? ` ${t.section}` : ""}{t.bpm ? ` ♩=${t.bpm}` : ""}</span>)}
+              </div>
+              <ScoreLinks text={s.entries.slice(-3).map(e => e.content).join(" ") + " " + recentSongs.map(t => t.song).join(" ")} />
+              {last.noteId && <NoteView key={last.noteId} noteId={last.noteId} />}
+              <button onClick={() => onStart(s.academy, s.student)}
+                className="w-full mt-1 px-3 py-2 rounded-lg bg-amber-500 text-slate-900 text-sm font-semibold flex items-center justify-center gap-1.5">
+                <PlusCircle size={15} /> 오늘 레슨 기록하기
+              </button>
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -1367,7 +1842,6 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, noteImage, academie
   const inp = "border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-amber-400";
   const academyOpts = recentAcademies(students);
   const upd = (id, k, v) => setBatch(batch.map(b => b.id === id ? { ...b, [k]: v } : b));
-  const updSkill = (id, k, v) => setBatch(batch.map(b => b.id === id ? { ...b, skills: { ...b.skills, [k]: Number(v) } } : b));
   const remove = (id) => setBatch(batch.filter(b => b.id !== id));
   // a group lesson shares one date and one place: entered once, applied to everyone
   const shared = {
@@ -1446,15 +1920,20 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, noteImage, academie
             <select className={inp} value={b.level} onChange={e => upd(b.id, "level", e.target.value)}>
               {LEVELS.map(l => <option key={l}>{l}</option>)}
             </select>
-            <input type="number" className={inp} value={b.bpm} onChange={e => upd(b.id, "bpm", e.target.value)} placeholder="BPM" />
+            <input type="number" inputMode="numeric" className={inp} value={b.wrist ?? ""} onChange={e => upd(b.id, "wrist", e.target.value)} placeholder="손목 연습 템포" />
           </div>
+          {b.segNote && (
+            <div className="mb-2 overflow-auto rounded-lg border border-amber-200 bg-white" style={{ maxHeight: "22vh" }}>
+              <img src={b.segNote} alt={`${idx + 1}번 학생 필기`} className="w-full block" draggable={false} />
+            </div>
+          )}
           <textarea className={inp + " w-full"} rows={4} value={b.content}
             onChange={e => upd(b.id, "content", e.target.value)} placeholder="레슨 내용" />
           <PrevLessons compact entries={priorLessons(students, b.student, b.academy, b.id)} />
 
           <button onClick={() => setOpenId(openId === b.id ? null : b.id)}
             className="text-xs text-slate-500 mt-2 hover:text-slate-800">
-            {openId === b.id ? "간단히 접기" : "과제·메모·실력 지표 펼치기"}
+            {openId === b.id ? "간단히 접기" : "과제·메모·곡 템포 펼치기"}
           </button>
           {openId === b.id && (
             <div className="mt-2 space-y-2">
@@ -1462,16 +1941,10 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, noteImage, academie
                 <textarea className={inp + " w-full"} rows={2} value={b.homework} onChange={e => upd(b.id, "homework", e.target.value)} placeholder="다음 과제/목표" />
                 <textarea className={inp + " w-full"} rows={2} value={b.memo} onChange={e => upd(b.id, "memo", e.target.value)} placeholder="메모" />
               </div>
-              <div className="flex flex-wrap gap-3 pt-1">
-                {SKILL_KEYS.map((k, i) => (
-                  <div key={k} className="flex items-center gap-2">
-                    <span className="text-xs text-slate-500 w-10">{k}</span>
-                    <input type="range" min={1} max={5} value={b.skills[k]}
-                      onChange={e => updSkill(b.id, k, e.target.value)} style={{ accentColor: SKILL_COLORS[i], width: 80 }} />
-                    <span className="text-xs font-semibold w-3 tabular-nums" style={{ color: SKILL_COLORS[i] }}>{b.skills[k]}</span>
-                  </div>
-                ))}
-              </div>
+              <TempoFields compact inp={inp} wrist={b.wrist} tempos={b.tempos}
+                songHints={songNamesOf(students, b.student)}
+                onWrist={v => upd(b.id, "wrist", v)} onTempos={v => upd(b.id, "tempos", v)} />
+              <div className="text-[11px] text-slate-400">실력 지표는 저장하면 AI가 지난 기록과 비교해 자동으로 매깁니다.</div>
             </div>
           )}
         </div>
@@ -1489,6 +1962,118 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, noteImage, academie
           <Save size={16} /> {batch.length}명 모두 저장
         </button>
       </div>
+    </div>
+  );
+}
+
+
+/* ================= Tempo fields / skill view / score notes ================= */
+// song names this student has practised (for quick picking)
+function songNamesOf(students, name) {
+  const set = new Set();
+  students.filter(s => s.student === name).forEach(s => s.entries.forEach(e => songTemposOf(e).forEach(t => set.add(t.song))));
+  return [...set];
+}
+
+function TempoFields({ inp, wrist, tempos = [], legacy, songHints = [], onWrist, onTempos, compact = false }) {
+  const list = tempos || [];
+  const upd = (i, k, v) => onTempos(list.map((t, j) => j === i ? { ...t, [k]: v } : t));
+  return (
+    <div className={compact ? "space-y-2" : "space-y-3"}>
+      <label className="block min-w-0">
+        <div className="text-xs font-medium text-slate-500 mb-1">손목 연습 템포 <span className="text-slate-400 font-normal">— 실력 변화의 기준</span></div>
+        <input type="number" inputMode="numeric" className={inp + (compact ? " w-full" : "")} value={wrist ?? ""}
+          onChange={e => onWrist(e.target.value)} placeholder="예: 115 (안 했으면 비워 두기)" />
+        {legacy && !wrist && <div className="text-[11px] text-slate-400 mt-1">예전 템포 칸 값: ♩={legacy} (손목·곡 구분 없이 적던 값)</div>}
+      </label>
+      <div>
+        <div className="text-xs font-medium text-slate-500 mb-1">곡·교재 템포 <span className="text-slate-400 font-normal">— 필요할 때만</span></div>
+        {list.map((t, i) => (
+          <div key={i} className="flex gap-1.5 mb-1.5 min-w-0">
+            <input className={inp + " flex-1 min-w-0"} list="song-hints" value={t.song} placeholder="곡 또는 교재 (예: 붉은 노을)"
+              onChange={e => upd(i, "song", e.target.value)} />
+            <input type="number" inputMode="numeric" className={inp + " w-24 shrink-0"} value={t.bpm} placeholder="♩="
+              onChange={e => upd(i, "bpm", e.target.value)} />
+            <button type="button" onClick={() => onTempos(list.filter((_, j) => j !== i))}
+              className="px-2 text-slate-400 hover:text-rose-600 shrink-0"><Trash2 size={15} /></button>
+          </div>
+        ))}
+        <datalist id="song-hints">{[...new Set([...songHints, ...SCORES.map(s => s.title)])].map(n => <option key={n} value={n} />)}</datalist>
+        <button type="button" onClick={() => onTempos([...list, { song: "", bpm: "" }])}
+          className="text-xs px-3 py-1.5 rounded-lg border border-dashed border-slate-300 text-slate-600 hover:border-amber-400">
+          ＋ 곡 템포 추가
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SkillChips({ skills }) {
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {SKILL_KEYS.map((k, i) => (
+        <span key={k} className="text-xs px-2 py-0.5 rounded-full border" style={{ color: SKILL_COLORS[i], borderColor: SKILL_COLORS[i] + "55" }}>
+          {k} <b className="tabular-nums">{skills?.[k] ?? "-"}</b>
+        </span>
+      ))}
+    </div>
+  );
+}
+
+function SkillView({ e }) {
+  return (
+    <div className="rounded-xl bg-slate-50 border border-slate-200 p-3">
+      <div className="text-xs font-medium text-slate-500 mb-1.5 flex items-center gap-1"><Sparkles size={12} className="text-amber-500" /> 실력 지표 (AI 자동)</div>
+      {e.skills && !e.skillsPending ? (
+        <>
+          <SkillChips skills={e.skills} />
+          <div className="text-[11px] text-slate-400 mt-1.5">
+            {e.skillsBy === "ai" ? (e.ai?.reason || "지난 기록과 비교해 AI가 매긴 값") : "예전에 직접 입력한 값"} · 내용을 고쳐 저장하면 다시 매깁니다.
+          </div>
+        </>
+      ) : (
+        <div className="text-xs text-slate-500">
+          저장하면 곡 수준·진도·손목 템포를 지난 기록과 비교해 AI가 자동으로 매깁니다.
+          {!getApiKey() && " (설정에 API 키가 있어야 합니다)"}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// score notes for songs mentioned in the text
+function ScoreLinks({ text, defaultOpen = false }) {
+  const hits = useMemo(() => scoresIn(text), [text]);
+  const [open, setOpen] = useState(defaultOpen ? 0 : -1);
+  if (!hits.length) return null;
+  return (
+    <div className="rounded-xl border border-indigo-100 bg-indigo-50/50 p-3">
+      <div className="text-xs font-medium text-indigo-700 mb-1.5 flex items-center gap-1"><FileText size={12} /> 악보 정보</div>
+      <div className="flex flex-wrap gap-1.5">
+        {hits.map((sc, i) => (
+          <button type="button" key={sc.title + sc.artist} onClick={() => setOpen(open === i ? -1 : i)}
+            className={"text-xs px-2.5 py-1 rounded-full border " + (open === i ? "bg-indigo-600 text-white border-indigo-600" : "bg-white border-indigo-200 text-indigo-700")}>
+            {sc.title}{sc.artist ? ` · ${sc.artist}` : ""} {sc.tempo}
+          </button>
+        ))}
+      </div>
+      {open >= 0 && hits[open] && <ScoreCard sc={hits[open]} />}
+    </div>
+  );
+}
+
+function ScoreCard({ sc }) {
+  return (
+    <div className="mt-2 text-xs text-slate-600 space-y-1 bg-white rounded-lg border border-indigo-100 p-2.5">
+      <div><b>원곡 템포</b> {sc.tempo || "-"} · {sc.time} · 난이도 {sc.level || "-"}</div>
+      {sc.sections.length > 0 && <div><b>구성</b> {sc.sections.join(" - ")}</div>}
+      {sc.summary && <div>{sc.summary}</div>}
+      {sc.techniques.length > 0 && <div><b>핵심 기술</b> {sc.techniques.join(" / ")}</div>}
+      {sc.points.length > 0 && (
+        <div><b>지도 포인트</b>
+          <ul className="list-disc pl-4 mt-0.5">{sc.points.map((p, i) => <li key={i}>{p}</li>)}</ul>
+        </div>
+      )}
     </div>
   );
 }
@@ -1576,7 +2161,7 @@ function PrevLessons({ entries, compact = false }) {
     return (
       <div className="text-xs text-slate-500 bg-slate-50 rounded-lg px-2.5 py-1.5 mt-2">
         <span className="font-medium text-slate-600">지난 레슨 {e.date.slice(5)}</span>
-        {e.bpm ? ` · ♩=${e.bpm}` : ""} · {e.content || "-"}
+        {tempoText(e) ? ` · ${tempoText(e)}` : ""} · {e.content || "-"}
         {e.homework && <span className="text-teal-700"> · 과제: {e.homework}</span>}
         {e.noteId && <NoteView key={e.noteId} noteId={e.noteId} />}
       </div>
@@ -1590,7 +2175,7 @@ function PrevLessons({ entries, compact = false }) {
         {shown.map(e => (
           <div key={e.id} className="border-l-2 border-teal-300 pl-2.5">
             <div className="text-xs text-slate-500 tabular-nums">
-              {e.date}{e.level ? ` · ${e.level}` : ""}{e.bpm ? ` · ♩=${e.bpm}` : ""}
+              {e.date}{e.level ? ` · ${e.level}` : ""}{tempoText(e) ? ` · ${tempoText(e)}` : ""}
             </div>
             <div className="text-sm text-slate-700">{e.content || "-"}</div>
             {e.homework && <div className="text-xs text-teal-700">과제 · {e.homework}</div>}
@@ -1611,7 +2196,6 @@ function PrevLessons({ entries, compact = false }) {
 /* ================= Entry form ================= */
 function EntryForm({ editing, setEditing, onSave, onCancel, onToBatch, onNoteSnapshot, note, padFlush, onImage, onDrawing, parsing, parseErr, academies, students }) {
   const set = (k, v) => setEditing({ ...editing, [k]: v });
-  const setSkill = (k, v) => setEditing({ ...editing, skills: { ...editing.skills, [k]: Number(v) } });
   const inp = "w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-amber-400";
   const imgRef = useRef(null);
   const [mode, setMode] = useState(note?.kind === "draw" ? "draw" : "photo"); // photo | draw
@@ -1655,7 +2239,8 @@ function EntryForm({ editing, setEditing, onSave, onCancel, onToBatch, onNoteSna
           </div>
         ) : (
           <DrawPad onRead={onDrawing} onSnapshot={onNoteSnapshot} parsing={parsing}
-            initialImage={note?.kind === "draw" ? note.src : null} flushRef={padFlush} />
+            initialImage={note?.kind === "draw" ? note.src : null} initialSplits={note?.kind === "draw" ? note.splits : null}
+            flushRef={padFlush} />
         )}
         {mode === "photo" && note?.kind === "photo" && (
           <img src={note.src} alt="노트 사진" draggable={false} className="mt-3 w-full max-h-80 object-contain rounded-lg border border-slate-200 bg-white" />
@@ -1693,24 +2278,11 @@ function EntryForm({ editing, setEditing, onSave, onCancel, onToBatch, onNoteSna
           <Field label="다음 과제/목표"><textarea className={inp} rows={3} value={editing.homework} onChange={e => set("homework", e.target.value)} /></Field>
           <Field label="메모/특이사항"><textarea className={inp} rows={3} value={editing.memo} onChange={e => set("memo", e.target.value)} /></Field>
         </div>
-        <Field label={`연습 템포 BPM ${editing.bpm ? "(♩=" + editing.bpm + ")" : ""}`}>
-          <input type="number" className={inp} value={editing.bpm} onChange={e => set("bpm", e.target.value)} placeholder="예: 100" />
-        </Field>
-
-        <div>
-          <div className="text-xs font-medium text-slate-500 mb-2">실력 지표 (1~5)</div>
-          <div className="space-y-2">
-            {SKILL_KEYS.map((k, i) => (
-              <div key={k} className="flex items-center gap-3">
-                <span className="w-14 text-sm text-slate-600">{k}</span>
-                <input type="range" min={1} max={5} value={editing.skills[k]}
-                  onChange={e => setSkill(k, e.target.value)}
-                  className="flex-1" style={{ accentColor: SKILL_COLORS[i] }} />
-                <span className="w-5 text-center text-sm font-semibold tabular-nums" style={{ color: SKILL_COLORS[i] }}>{editing.skills[k]}</span>
-              </div>
-            ))}
-          </div>
-        </div>
+        <TempoFields inp={inp} wrist={editing.wrist} tempos={editing.tempos}
+          legacy={editing.bpm} songHints={songNamesOf(students, editing.student)}
+          onWrist={v => set("wrist", v)} onTempos={v => set("tempos", v)} />
+        <ScoreLinks text={editing.content + " " + (editing.tempos || []).map(t => t.song).join(" ")} />
+        <SkillView e={editing} />
       </div>
 
       <div className="flex gap-2 justify-end flex-wrap">
@@ -1751,17 +2323,33 @@ function exportPng(c, maxY) {
   return t.toDataURL("image/png");
 }
 
+// PNG data URL of one horizontal band (logical y0..y1) of the pad
+function exportRange(c, y0, y1) {
+  const scale = c.width / LOGICAL_W;
+  const top = Math.round(Math.max(0, y0) * scale), h = Math.round((Math.min(LOGICAL_H, y1) - Math.max(0, y0)) * scale);
+  const t = document.createElement("canvas");
+  t.width = c.width; t.height = h;
+  const tc = t.getContext("2d");
+  tc.fillStyle = "#ffffff"; tc.fillRect(0, 0, t.width, h);
+  tc.drawImage(c, 0, top, c.width, h, 0, 0, t.width, h);
+  return t.toDataURL("image/png");
+}
+const CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮";
+
 // onSnapshot receives the handwriting shortly after each stroke and when the pad goes away,
 // so it can be kept (draft, saved note) and stay visible elsewhere. initialImage puts a
 // kept drawing back on the pad; flushRef.current() hands over a pending snapshot at once.
-function DrawPad({ onRead, onSnapshot, parsing, initialImage, flushRef }) {
+function DrawPad({ onRead, onSnapshot, parsing, initialImage, initialSplits, flushRef }) {
   const snapRef = useRef(onSnapshot);
   snapRef.current = onSnapshot;
   const initialRef = useRef(initialImage);
+  // "다음 학생" dividers (logical y); the pad is read piece by piece when there are any
+  const splitsRef = useRef(Array.isArray(initialSplits) ? initialSplits.slice() : []);
+  const [splitCount, setSplitCount] = useState(splitsRef.current.length);
   const snapTimer = useRef(null);
   const snapNow = () => {
     clearTimeout(snapTimer.current); snapTimer.current = null;
-    if (cvs.current && dirtyRef.current && snapRef.current) snapRef.current(exportPng(cvs.current, maxYRef.current));
+    if (cvs.current && dirtyRef.current && snapRef.current) snapRef.current(exportPng(cvs.current, maxYRef.current), splitsRef.current.slice());
   };
   const scheduleSnap = () => {
     clearTimeout(snapTimer.current);
@@ -1912,7 +2500,7 @@ function DrawPad({ onRead, onSnapshot, parsing, initialImage, flushRef }) {
       c.removeEventListener("touchend", tEnd);
       c.removeEventListener("touchcancel", tEnd);
       clearTimeout(snapTimer.current);
-      if (dirtyRef.current && snapRef.current) snapRef.current(exportPng(c, maxYRef.current));
+      if (dirtyRef.current && snapRef.current) snapRef.current(exportPng(c, maxYRef.current), splitsRef.current.slice());
     };
   }, []);
 
@@ -1928,12 +2516,62 @@ function DrawPad({ onRead, onSnapshot, parsing, initialImage, flushRef }) {
     const ctx = cvs.current.getContext("2d");
     ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
     dirtyRef.current = false; setDirty(false); maxYRef.current = 0;
+    splitsRef.current = []; setSplitCount(0);
     clearTimeout(snapTimer.current); snapTimer.current = null;
     snapRef.current?.(null);
   };
 
+  const drawDivider = (ctx, y, n) => {
+    ctx.save();
+    ctx.strokeStyle = "#f59e0b"; ctx.lineWidth = 5; ctx.setLineDash([]);
+    ctx.beginPath(); ctx.moveTo(60, y); ctx.lineTo(LOGICAL_W - 12, y); ctx.stroke();
+    ctx.fillStyle = "#f59e0b"; ctx.beginPath(); ctx.arc(32, y, 20, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#ffffff"; ctx.font = "bold 24px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(String(n), 32, y + 1);
+    ctx.restore();
+  };
+  // start the next student's part below what is written, and scroll there
+  const nextStudent = () => {
+    const last = splitsRef.current[splitsRef.current.length - 1] || 0;
+    if (maxYRef.current < last + 30) { alert("먼저 지금 학생의 내용을 쓴 뒤 눌러 주세요."); return; }
+    const y = Math.max(maxYRef.current + 45, last + 120);
+    if (y > LOGICAL_H - 160) { alert("필기 칸이 거의 찼습니다. 지금까지 쓴 내용을 먼저 '필기 읽기'로 읽어 주세요."); return; }
+    const ctx = cvs.current.getContext("2d");
+    splitsRef.current = [...splitsRef.current, y];
+    drawDivider(ctx, y, splitsRef.current.length + 1);
+    setSplitCount(splitsRef.current.length);
+    maxYRef.current = y + 25;
+    markDirty(); scheduleSnap();
+    const c = cvs.current, scale = c.clientWidth / LOGICAL_W;
+    const max = Math.max(0, c.clientHeight - (wrapRef.current?.clientHeight || 0));
+    const next = Math.max(0, Math.min(max, (y - 60) * scale));
+    offsetRef.current = next; setOffset(next);
+  };
+  // take back the last divider (only its band is wiped)
+  const undoDivider = () => {
+    const y = splitsRef.current[splitsRef.current.length - 1];
+    if (y == null) return;
+    const ctx = cvs.current.getContext("2d");
+    ctx.fillStyle = "#ffffff"; ctx.fillRect(0, y - 22, LOGICAL_W, 44);
+    splitsRef.current = splitsRef.current.slice(0, -1);
+    setSplitCount(splitsRef.current.length);
+    scheduleSnap();
+  };
+
   // export cropped to the written area (blank bottom trimmed -> better AI reading)
-  const read = () => onRead(exportPng(cvs.current, maxYRef.current).split(",")[1]);
+  const read = () => {
+    const c = cvs.current;
+    const full = exportPng(c, maxYRef.current).split(",")[1];
+    const sp = splitsRef.current;
+    if (!sp.length) return onRead(full);
+    const bounds = [0, ...sp, maxYRef.current + 40];
+    const segments = [];
+    for (let i = 0; i < bounds.length - 1; i++) {
+      const y0 = i ? bounds[i] + 22 : 0, y1 = bounds[i + 1] - (i < sp.length ? 8 : 0);
+      if (y1 - y0 > 30) segments.push(exportRange(c, y0, Math.max(y1, y0 + 80)));
+    }
+    onRead(full, segments, sp.slice());
+  };
 
   const toolBtn = (t, icon, label) => (
     <button onClick={() => setTool(t)} draggable={false} style={NOSEL}
@@ -1947,7 +2585,7 @@ function DrawPad({ onRead, onSnapshot, parsing, initialImage, flushRef }) {
     <div onContextMenu={e => e.preventDefault()}
       className={full ? "fixed inset-0 z-50 bg-white flex flex-col p-3 gap-2" : ""}
       style={full ? { ...NOSEL, paddingTop: "calc(env(safe-area-inset-top) + 12px)" } : NOSEL}>
-      {!full && <div className="text-xs text-slate-500 mb-2">아래 칸에 애플펜슬로 쓰세요(손가락으로는 써지지 않아요). 두 손가락으로 위아래 스크롤. 레슨 중엔 "전체화면"으로 크게 쓰는 걸 권합니다.</div>}
+      {!full && <div className="text-xs text-slate-500 mb-2">아래 칸에 애플펜슬로 쓰세요(손가락으로는 써지지 않아요). 두 손가락으로 위아래 스크롤. 단체 레슨은 한 학생을 다 쓴 뒤 "다음 학생"을 누르고, 맨 위에 학생 이름부터 쓰세요.</div>}
       <div className="flex gap-2 items-center flex-wrap">
         {toolBtn("pen", <PenLine size={14} />, "펜")}
         {toolBtn("eraser", <Eraser size={14} />, "지우개")}
@@ -1955,6 +2593,14 @@ function DrawPad({ onRead, onSnapshot, parsing, initialImage, flushRef }) {
           className="px-3 py-2 rounded-lg text-sm flex items-center gap-1.5 border border-slate-300 text-slate-600">
           <RotateCcw size={14} /> 전체 지우기
         </button>
+        <button onClick={nextStudent} draggable={false} style={NOSEL}
+          className="px-3 py-2 rounded-lg text-sm flex items-center gap-1.5 border border-amber-400 bg-amber-50 text-amber-800 font-medium">
+          <Users size={14} /> 다음 학생 ({CIRCLED[splitCount + 1] || splitCount + 2})
+        </button>
+        {splitCount > 0 && (
+          <button onClick={undoDivider} draggable={false} style={NOSEL}
+            className="px-2.5 py-2 rounded-lg text-xs border border-slate-300 text-slate-500">구분 취소</button>
+        )}
         <button onClick={() => setFull(f => !f)} draggable={false} style={NOSEL}
           className="ml-auto px-3 py-2 rounded-lg text-sm flex items-center gap-1.5 border border-slate-300 text-slate-600">
           {full ? <><Minimize2 size={14} /> 축소</> : <><Maximize2 size={14} /> 전체화면</>}
@@ -1977,7 +2623,7 @@ function DrawPad({ onRead, onSnapshot, parsing, initialImage, flushRef }) {
         <button onClick={read} disabled={!dirty || parsing} draggable={false} style={NOSEL}
           className="ml-auto px-5 py-2.5 rounded-lg bg-slate-900 text-white text-sm font-medium disabled:opacity-40 flex items-center gap-1.5">
           {parsing ? <Loader2 className="animate-spin" size={15} /> : <Sparkles size={15} />}
-          {parsing ? "읽는 중…" : "필기 읽기"}
+          {parsing ? "읽는 중…" : splitCount ? `${splitCount + 1}명 필기 읽기` : "필기 읽기"}
         </button>
       </div>
     </div>
@@ -1994,7 +2640,17 @@ function Field({ label, children }) {
 }
 
 /* ================= Settings (API key) ================= */
-function SettingsPage({ onBack, lessons, driveLast, onDriveBackup, correctionCount, onResetCorrections }) {
+function SettingsPage({ onBack, lessons, driveLast, onDriveBackup, correctionCount, onResetCorrections, onReassessAll }) {
+  const [rescore, setRescore] = useState("");
+  const notAi = lessons.filter(l => l.student && l.skillsBy !== "ai").length;
+  const doRescore = async () => {
+    if (!getApiKey()) { alert("먼저 위에 API 키를 저장하세요."); return; }
+    if (!confirm(`레슨 ${lessons.length}개의 실력 지표를 학생별 기록 흐름에 맞춰 AI가 다시 매깁니다. 학생 수만큼 AI를 호출하며 몇 분 걸릴 수 있습니다. 진행할까요?`)) return;
+    setRescore("시작하는 중…");
+    const r = await onReassessAll((n, total) => setRescore(`학생 ${n}/${total}명 매기는 중…`));
+    if (r.busy) { setRescore("방금 저장한 레슨을 매기는 중입니다. 잠시 뒤 다시 눌러 주세요."); return; }
+    setRescore(r.failed ? `${r.done}개 완료, ${r.failed}개 실패 — 다시 누르면 이어서 할 수 있습니다.` : `${r.done}개 레슨을 다시 매겼습니다.`);
+  };
   const [showFixes, setShowFixes] = useState(false);
   const hints = useMemo(() => buildHints(lessons), [lessons, correctionCount]);
   const [key, setKey] = useState(getApiKey());
@@ -2065,6 +2721,19 @@ function SettingsPage({ onBack, lessons, driveLast, onDriveBackup, correctionCou
           콘솔에서 키 발급 <ExternalLink size={13} />
         </a>
         <p className="text-xs text-slate-400 pt-1">주의: 개인용 기기에서만 사용하세요. 키를 넣은 앱을 남과 공유하면 키가 노출될 수 있습니다.</p>
+      </div>
+      <div className={card + " p-6 space-y-3"}>
+        <div className="font-semibold text-slate-800 flex items-center gap-1.5"><Sparkles size={17} /> 실력 지표 자동 평가</div>
+        <p className="text-sm text-slate-500">
+          레슨을 저장하면 AI가 그 학생의 지난 기록(곡 수준·진도·손목 연습 템포)과 비교해 실력 지표를 매기고, 기록에서 손목 템포와 곡 템포를 나눠 정리합니다.
+          예전 기록은 직접 매긴 값이거나 손목·곡 템포가 섞여 있으니, 아래 버튼으로 한 번 전체를 다시 매기면 그래프가 정확해집니다.
+        </p>
+        <div className="text-sm text-slate-600">AI가 아직 매기지 않은 레슨: <b className="tabular-nums">{notAi}</b>개 / 전체 {lessons.length}개</div>
+        <button onClick={doRescore} disabled={!!rescore && rescore.endsWith("…")}
+          className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-medium flex items-center gap-1.5 disabled:opacity-50">
+          {rescore.endsWith("…") ? <Loader2 size={15} className="animate-spin" /> : <Sparkles size={15} />} 전체 다시 매기기
+        </button>
+        {rescore && <div className="text-xs text-slate-500">{rescore}</div>}
       </div>
       <div className={card + " p-6 space-y-3"}>
         <div>

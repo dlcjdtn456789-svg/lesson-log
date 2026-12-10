@@ -287,8 +287,8 @@ function lessonLogDoc(month, lessons) {
         .sort((a, b) => b.length - a.length || a[0].student.localeCompare(b[0].student))
         .map(es => {
           const last = es[es.length - 1];
-          const bpm = [...es].reverse().find(e => e.bpm)?.bpm;
-          return [last.student, last.academy || "-", `${es.length}회`, es[0].date, last.date, last.level || "-", bpm ? `♩=${bpm}` : "-"];
+          const tempo = [...es].reverse().find(e => e.tempo)?.tempo;
+          return [last.student, last.academy || "-", `${es.length}회`, es[0].date, last.date, last.level || "-", tempo || "-"];
         }),
     ]),
   ];
@@ -300,7 +300,7 @@ function lessonLogDoc(month, lessons) {
     lessons.forEach(e => {
       children.push(h3(`${e.date.slice(5)} (${weekday(e.date)})   ${e.student}${e.academy ? ` · ${e.academy}` : ""}`));
       const rows = [
-        ["레벨 · 템포", [e.level, e.bpm && `♩=${e.bpm}`].filter(Boolean).join("   ")],
+        ["레벨 · 템포", [e.level, e.tempo].filter(Boolean).join("   ")],
         ["실력 지표", SKILL_KEYS.map(k => `${k} ${e.skills?.[k] ?? "-"}`).join("    ")],
         ["레슨 내용", e.content],
         ["다음 과제", e.homework],

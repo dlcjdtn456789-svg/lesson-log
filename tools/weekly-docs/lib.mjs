@@ -84,6 +84,24 @@ export function appendRunLog(line) {
 
 export const lessonsOf = (d) => (Array.isArray(d) ? d : Array.isArray(d?.lessons) ? d.lessons : null);
 
+// same rules as the app: wrist-practice tempo is the yardstick, song tempos are listed per song
+function wristFromText(t) {
+  const s = String(t || "");
+  const i = s.search(/손목\s*(훈련|연습)|hand\s*training/i);
+  if (i < 0) return null;
+  const seg = s.slice(i).split(/\s*[\/,·\n]\s*|\.\s/)[0]
+    .replace(/\(([^)]*)\)/g, (m, x) => (/tempo|템포/i.test(x) ? ` ${x} ` : " ")); // keep "(Tempo 114)", drop "(16Beat)"
+  const nums = (seg.match(/\d{2,3}/g) || []).map(Number).filter(n => n >= 40 && n <= 240);
+  return nums.length ? Math.max(...nums) : null;
+}
+function tempoText(l) {
+  const w = Number(l.wrist) || Number(l.ai?.wrist) || wristFromText(l.content);
+  const own = (Array.isArray(l.tempos) ? l.tempos : []).filter(t => t && t.song && Number(t.bpm));
+  const songs = own.length ? own : (Array.isArray(l.ai?.songs) ? l.ai.songs : []).filter(t => t && t.song && Number(t.bpm));
+  const parts = [w ? `손목 ♩=${w}` : "", ...songs.map(t => `${t.song} ♩=${t.bpm}`)].filter(Boolean);
+  return parts.length ? parts.join(" · ") : (l.bpm === "" || l.bpm == null ? "" : `♩=${l.bpm}`);
+}
+
 export function loadLessons(file = PATHS.backup) {
   const raw = readJSON(file, null);
   if (!raw) throw new Error(`백업 파일이 없습니다: ${file}`);
@@ -97,6 +115,7 @@ export function loadLessons(file = PATHS.backup) {
       content: asStr(l.content).trim(), homework: asStr(l.homework).trim(), memo: asStr(l.memo).trim(),
       level: asStr(l.level), bpm: l.bpm === "" || l.bpm == null ? "" : String(l.bpm),
       skills: l.skills && typeof l.skills === "object" ? l.skills : {},
+      tempo: tempoText(l),
     }))
     .sort((a, b) => a.date.localeCompare(b.date));
 }
@@ -113,7 +132,7 @@ export function groupByMonth(lessons) {
 }
 
 export const lessonLine = (e) =>
-  `- ${e.date} ${e.student}${e.academy ? `(${e.academy})` : ""} [${e.level || "레벨 미정"}${e.bpm ? ` ♩${e.bpm}` : ""}] ` +
+  `- ${e.date} ${e.student}${e.academy ? `(${e.academy})` : ""} [${e.level || "레벨 미정"}${e.tempo ? ` ${e.tempo}` : ""}] ` +
   SKILL_KEYS.map(k => `${k}${e.skills?.[k] ?? "-"}`).join(" ") +
   ` | 내용: ${e.content || "-"}` + (e.homework ? ` | 과제: ${e.homework}` : "") + (e.memo ? ` | 메모: ${e.memo}` : "");
 
