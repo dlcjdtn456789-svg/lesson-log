@@ -16,9 +16,11 @@ const SKILL_COLORS = ["#d97706", "#0d9488", "#4f46e5", "#e11d48", "#0891b2"];
 const LEVELS = ["초급", "중급", "고급"];
 const STORAGE_KEY = "lesson_manager_v1";
 
+// local calendar date (toISOString is UTC: before 9 a.m. in Korea it gives yesterday)
+const todayLocal = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
 const emptyEntry = () => ({
   id: crypto.randomUUID(),
-  date: new Date().toISOString().slice(0, 10),
+  date: todayLocal(),
   academy: "",
   student: "",
   content: "",
@@ -67,6 +69,72 @@ async function saveData(list) {
     return true;
   } catch (e) { console.error("저장 실패", e); return false; }
 }
+
+/* ---------- IndexedDB: note images and the unsaved-form draft ---------- */
+// localStorage holds only ~5MB, so pictures and drafts live here instead.
+let idbPromise = null;
+function idb() {
+  if (!idbPromise) idbPromise = new Promise((res, rej) => {
+    const r = indexedDB.open("lesson_log", 1);
+    r.onupgradeneeded = () => { r.result.createObjectStore("notes"); r.result.createObjectStore("misc"); };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+  return idbPromise;
+}
+async function idbDo(store, mode, fn) {
+  try {
+    const db = await idb();
+    return await new Promise((res, rej) => {
+      const tx = db.transaction(store, mode);
+      const req = fn(tx.objectStore(store));
+      tx.oncomplete = () => res(req && req.result);
+      tx.onerror = () => rej(tx.error);
+    });
+  } catch (e) { console.error("IndexedDB", e); return undefined; }
+}
+const idbGet = (store, key) => idbDo(store, "readonly", s => s.get(key));
+const idbPut = (store, key, val) => idbDo(store, "readwrite", s => s.put(val, key));
+const idbDel = (store, key) => idbDo(store, "readwrite", s => s.delete(key));
+const idbAll = (store) => idbDo(store, "readonly", s => s.getAll());
+
+const loadImg = (src) => new Promise((res, rej) => {
+  const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src;
+});
+// Shrinks a note for keeping: handwriting -> pure black/white PNG (compresses to a few
+// dozen KB), photo -> small grayscale JPEG.
+async function compressNote(src, kind) {
+  const img = await loadImg(src);
+  const w = Math.min(kind === "draw" ? 760 : 1000, img.width);
+  const h = Math.round(img.height * (w / img.width));
+  const c = document.createElement("canvas"); c.width = w; c.height = h;
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(img, 0, 0, w, h);
+  const d = ctx.getImageData(0, 0, w, h); const p = d.data;
+  for (let i = 0; i < p.length; i += 4) {
+    const g = p[i] * 0.3 + p[i + 1] * 0.59 + p[i + 2] * 0.11;
+    const v = kind === "draw" ? (g < 190 ? 0 : 255) : g;
+    p[i] = p[i + 1] = p[i + 2] = v;
+  }
+  ctx.putImageData(d, 0, 0);
+  return kind === "draw" ? c.toDataURL("image/png") : c.toDataURL("image/jpeg", 0.6);
+}
+const blobToDataUrl = (blob) => new Promise((res, rej) => {
+  const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(blob);
+});
+
+// Notes ride inside Drive backups as extra entries (no date/student, so the PC tools skip them).
+const NOTE_PREFIX = "__note__";
+const isMetaEntry = (x) => x && typeof x.id === "string" && x.id.startsWith("__");
+async function withNotes(lessons) {
+  const used = new Set(lessons.map(l => l.noteId).filter(Boolean));
+  if (!used.size) return [];
+  const all = (await idbAll("notes")) || [];
+  return all.filter(n => n && used.has(n.id))
+    .map(n => ({ id: NOTE_PREFIX + n.id, kind: "note", noteId: n.id, at: n.at, data: n.data }));
+}
+const DRAFT_KEY = "form_draft";
 
 /* ---------- Anthropic API (direct from browser, user-supplied key) ---------- */
 const API_KEY_STORAGE = "lesson_api_key";
@@ -249,16 +317,17 @@ async function parseImage(src, hints) {
 "date": "YYYY-MM-DD 형식, 노트에 없으면 빈 문자열",
 "academy": "학원명, 없으면 빈 문자열",
 "student": "학생 이름, 없으면 빈 문자열",
-"content": "레슨에서 다룬 내용을 곡/패턴/루디먼트 위주로 정리",
-"homework": "다음 과제 또는 목표",
-"memo": "특이사항/코멘트",
+"content": "레슨에서 다룬 내용을 노트에 적힌 그대로 빠짐없이 옮겨 적기",
+"homework": "다음 과제 또는 목표를 적힌 그대로",
+"memo": "특이사항/코멘트를 적힌 그대로",
 "skills": {"리듬":1~5, "테크닉":1~5, "독보":1~5, "표현":1~5, "완성도":1~5},
 "level": "초급 또는 중급 또는 고급 중 하나",
 "bpm": 숫자 또는 null
 }
+중요: 이 기록은 다음 레슨 때 무엇을 했는지 정확히 다시 보기 위한 것입니다. 요약하거나 줄이지 마세요. 노트에 적힌 곡명, 섹션(Intro/Verse/Chorus 등), 마디 번호, 템포와 템포 변화(예: 90→100), 교재 이름·페이지·패턴 번호, 연습 방법, 지적·교정한 점, 화살표나 괄호로 적은 보충 설명까지 모두 옮겨 적으세요. 항목이 여러 개면 " / "로 구분하고, 노트의 순서를 지키세요. 읽기 어려운 글자는 문맥상 가장 그럴듯한 단어로 쓰되 없는 내용을 지어내지 마세요.
 실력을 추정하기 어려우면 3으로 두세요. 여러 학생이 같은 학원/날짜를 공유하면 각 객체에 같은 값을 넣으세요.${hintsText(hints)}` },
     ],
-  }], 1200);
+  }], 4000);
   const text = data.content.filter(c => c.type === "text").map(c => c.text).join("\n")
     .replace(/```json/g, "").replace(/```/g, "").trim();
   const parsed = JSON.parse(text);
@@ -284,7 +353,7 @@ async function uploadToDrive(lessons) {
   const { url, key } = getDriveConfig();
   if (!url || !key) return null;
   const at = new Date().toISOString();
-  const body = JSON.stringify({ key, lessons: withCorrections(lessons) });
+  const body = JSON.stringify({ key, lessons: [...withCorrections(lessons), ...(await withNotes(lessons))] });
   const headers = { "content-type": "text/plain;charset=utf-8" };
   let result, resp = null;
   try {
@@ -366,9 +435,18 @@ export default function App() {
   };
 
   useEffect(() => {
-    loadData().then(res => {
+    loadData().then(async res => {
       setLessons(res.data);
       if (res.corrupt) setLoadWarn(true);
+      // bring back a lesson that was being written when the app was closed or reloaded
+      const d = await idbGet("misc", DRAFT_KEY);
+      const fresh = d && Date.now() - (d.at || 0) < 3 * 24 * 3600 * 1000;
+      if (fresh && d.tab === "batch" && Array.isArray(d.batch) && d.batch.length) {
+        setBatch(d.batch); setNote(d.note || null); setTab("batch"); setRestored(true);
+      } else if (fresh && d.tab === "form" && d.editing &&
+                 (d.note || d.editing.content || d.editing.student || d.editing.memo)) {
+        setEditing(d.editing); setNote(d.note || null); setTab("form"); setRestored(true);
+      }
       setReady(true);
       const hasData = res.ok && !res.corrupt && res.data.length > 0;
       const link = readConnectLink();
@@ -426,10 +504,12 @@ export default function App() {
   const startAdd = () => {
     if (tab === "batch" && batch.length &&
         !confirm("작성 중인 단체 기록이 사라집니다. 새 레슨을 추가할까요?")) return;
-    setBatch([]); setNoteImage(null);
+    if (tab === "form" && editing && (editing.content || editing.student || noteRef.current) &&
+        !confirm("작성 중인 레슨 기록과 필기가 사라집니다. 새 레슨을 추가할까요?")) return;
+    setBatch([]); setNote(null); setRestored(false);
     setEditing(emptyEntry()); setTab("form");
   };
-  const startEdit = (e) => { setEditing({ ...e, skills: { ...e.skills } }); setTab("form"); };
+  const startEdit = (e) => { setNote(null); setRestored(false); setEditing({ ...e, skills: { ...e.skills } }); setTab("form"); };
   // what the AI read for each entry (by id), to learn from the teacher's fixes on save
   const aiRead = useRef({});
   const [correctionCount, setCorrectionCount] = useState(() => loadCorrections().length);
@@ -438,15 +518,22 @@ export default function App() {
     saved.forEach(s => { delete aiRead.current[s.id]; });
     if (pairs.length) setCorrectionCount(recordCorrections(pairs).length);
   };
-  const saveEntry = () => {
+  const savingRef = useRef(false);
+  const saveEntry = async () => {
     if (!editing.student.trim()) { alert("학생 이름을 입력하세요."); return; }
     if (!editing.date) { alert("날짜를 입력하세요."); return; }
-    learnFrom([editing]);
-    const exists = lessons.some(l => l.id === editing.id);
-    const next = exists ? lessons.map(l => l.id === editing.id ? editing : l)
-                        : [...lessons, editing];
+    if (savingRef.current) return;
+    savingRef.current = true;
+    const noteId = await storeNote();
+    const entry = noteId ? { ...editing, noteId } : editing;
+    learnFrom([entry]);
+    const exists = lessons.some(l => l.id === entry.id);
+    const next = exists ? lessons.map(l => l.id === entry.id ? entry : l)
+                        : [...lessons, entry];
     commit(next);
+    clearDraft(); setNote(null); setRestored(false);
     setEditing(null); setTab("list");
+    savingRef.current = false;
   };
   const removeEntry = (id) => {
     if (!confirm("이 레슨 기록을 삭제할까요?")) return;
@@ -458,17 +545,62 @@ export default function App() {
   const [batch, setBatch] = useState([]);
   // the note (handwriting or photo) last sent for reading; stays visible while the
   // group review is filled in, since the drawing pad itself is gone on that screen
-  const [noteImage, setNoteImageState] = useState(null);
-  const setNoteImage = (url) => setNoteImageState(prev => {
-    if (prev && prev.startsWith("blob:") && prev !== url) URL.revokeObjectURL(prev);
-    return url;
-  });
+  // { src: data URL, kind: "draw" | "photo" }; kept with the saved lessons as a small picture
+  const [note, setNoteState] = useState(null);
+  const noteRef = useRef(null);
+  const setNote = (n) => { noteRef.current = n; setNoteState(n); };
+  const noteImage = note?.src || null;
+  const padFlush = useRef(null); // the drawing pad's "hand over what is drawn right now"
+
+  // store the current note once; every lesson saved from it points at the same picture
+  const storeNote = async () => {
+    padFlush.current?.();
+    const n = noteRef.current;
+    if (!n) return null;
+    try {
+      const data = await compressNote(n.src, n.kind);
+      const id = crypto.randomUUID();
+      await idbPut("notes", id, { id, data, kind: n.kind, at: new Date().toISOString() });
+      return id;
+    } catch (e) { console.error("필기 저장 실패", e); return null; }
+  };
+
+  /* ---------- unsaved-form draft: survives switching apps (iOS may reload the page) ---------- */
+  const tabRef = useRef(tab); tabRef.current = tab;
+  const editingRef = useRef(editing); editingRef.current = editing;
+  const batchRef = useRef(batch); batchRef.current = batch;
+  const [restored, setRestored] = useState(false);
+  useEffect(() => {
+    if (tab !== "form" && tab !== "batch") return;
+    const t = setTimeout(saveDraft, 800);
+    return () => clearTimeout(t);
+  }, [tab, editing, batch, note]);
+  const saveDraft = () => {
+    const t = tabRef.current;
+    if (t !== "form" && t !== "batch") return;
+    idbPut("misc", DRAFT_KEY, {
+      tab: t, editing: editingRef.current, batch: batchRef.current, note: noteRef.current, at: Date.now(),
+    });
+  };
+  const clearDraft = () => idbDel("misc", DRAFT_KEY);
+  useEffect(() => {
+    const flush = () => {
+      if (document.visibilityState === "hidden") { padFlush.current?.(); saveDraft(); }
+    };
+    const leave = () => { padFlush.current?.(); saveDraft(); };
+    document.addEventListener("visibilitychange", flush);
+    window.addEventListener("pagehide", leave);
+    return () => {
+      document.removeEventListener("visibilitychange", flush);
+      window.removeEventListener("pagehide", leave);
+    };
+  }, []);
 
   const clamp = (n) => { const v = Number(n); return v >= 1 && v <= 5 ? v : 3; };
 
   const normalize = (p) => ({
     id: crypto.randomUUID(),
-    date: p.date || new Date().toISOString().slice(0, 10),
+    date: p.date || todayLocal(),
     academy: p.academy || "",
     student: p.student || "",
     content: p.content || "",
@@ -484,7 +616,11 @@ export default function App() {
 
   const applyParse = async (src, failMsg) => {
     setParsing(true); setParseErr("");
-    setNoteImage(src && src.base64 ? `data:${src.mediaType || "image/png"};base64,${src.base64}` : URL.createObjectURL(src));
+    if (src && src.base64) setNote({ src: `data:${src.mediaType || "image/png"};base64,${src.base64}`, kind: "draw" });
+    else {
+      try { setNote({ src: await compressNote(await blobToDataUrl(src), "photo"), kind: "photo" }); }
+      catch { setNote(null); }
+    }
     try {
       const arr = await parseImage(src, buildHints(lessons));
       const original = (p) => Object.fromEntries(CORRECTION_FIELDS.map(f => [f, String(p?.[f] ?? "").trim()]));
@@ -529,12 +665,18 @@ export default function App() {
       "필기를 읽지 못했습니다. 더 또렷하게 다시 쓰거나 아래에 직접 입력하세요.");
   };
 
-  const saveBatch = () => {
+  const saveBatch = async () => {
     const valid = batch.filter(b => b.student.trim() && b.date);
     if (!valid.length) { alert("저장할 항목이 없습니다. 학생 이름과 날짜를 확인하세요."); return; }
-    learnFrom(valid);
-    commit([...lessons, ...valid]);
-    setBatch([]); setNoteImage(null); setTab("list");
+    if (savingRef.current) return;
+    savingRef.current = true;
+    const noteId = await storeNote();
+    const saved = noteId ? valid.map(b => ({ ...b, noteId })) : valid;
+    learnFrom(saved);
+    commit([...lessons, ...saved]);
+    clearDraft(); setRestored(false);
+    setBatch([]); setNote(null); setTab("list");
+    savingRef.current = false;
   };
   // the note had more students than were recognized: turn the single form into a group review
   const formToBatch = () => {
@@ -573,8 +715,11 @@ export default function App() {
       const ocr = arr.find(isOcrEntry);
       const corrections = ocr ? mergeCorrections(ocr.corrections) : 0;
       if (corrections) setCorrectionCount(loadCorrections().length);
+      // note pictures saved with the lessons
+      arr.filter(a => a && a.kind === "note" && a.noteId && a.data)
+        .forEach(n => idbPut("notes", n.noteId, { id: n.noteId, data: n.data, at: n.at || "" }));
       const ids = new Set(lessons.map(l => l.id));
-      const add = arr.filter(a => a && a.id && !isOcrEntry(a) && !ids.has(a.id));
+      const add = arr.filter(a => a && a.id && !isMetaEntry(a) && !ids.has(a.id));
       if (add.length) commit([...lessons, ...add]);
       else if (corrections) scheduleDrive(lessons);
       return { lessons: add.length, corrections };
@@ -614,9 +759,17 @@ export default function App() {
         input, textarea, select, [contenteditable="true"] {
           -webkit-user-select: text; user-select: text; -webkit-touch-callout: default;
         }
+        /* iPad Safari gives date fields a wide native box that spills into the next column */
+        input[type="date"] {
+          -webkit-appearance: none; appearance: none;
+          display: block; min-width: 0; max-width: 100%; min-height: 2.4rem; background-color: #fff;
+        }
+        input[type="date"]::-webkit-date-and-time-value { text-align: left; margin: 0; }
+        input[type="date"]::-webkit-calendar-picker-indicator { margin: 0; }
       `}</style>
       {/* top bar */}
-      <header className="sticky top-0 z-20 bg-slate-900 text-white">
+      {/* the status bar overlays the page (black-translucent): keep the bar's content below it */}
+      <header className="sticky top-0 z-20 bg-slate-900 text-white" style={{ paddingTop: "env(safe-area-inset-top)" }}>
         <div className="max-w-6xl mx-auto px-4 h-16 flex items-center gap-3">
           <div className="w-9 h-9 rounded-xl bg-amber-500 grid place-items-center text-slate-900">
             <Music4 size={20} />
@@ -660,6 +813,12 @@ export default function App() {
             <button onClick={() => setLoadWarn(false)} className="ml-2 underline">닫기</button>
           </div>
         )}
+        {restored && (tab === "form" || tab === "batch") && (
+          <div className="mb-4 max-w-3xl mx-auto rounded-xl border border-teal-200 bg-teal-50 px-4 py-2.5 text-sm text-teal-800 flex items-center gap-2">
+            작성 중이던 기록{note ? "과 필기" : ""}를 복구했습니다. 이어서 작성하세요.
+            <button onClick={() => setRestored(false)} className="ml-auto text-xs underline">닫기</button>
+          </div>
+        )}
         {lessons.length === 0 && ["dashboard", "list", "students", "report"].includes(tab) && (
           <div className={card + " p-10 text-center"}>
             <div className="text-slate-800 font-semibold text-lg">아직 기록이 없습니다</div>
@@ -687,14 +846,22 @@ export default function App() {
           <BatchReview batch={batch} setBatch={setBatch} onSaveAll={saveBatch} noteImage={noteImage}
             onCancel={() => {
               if (!confirm("단체 기록을 취소할까요? 입력한 내용과 필기 원본이 사라집니다.")) return;
-              setBatch([]); setNoteImage(null); setTab("list");
+              clearDraft(); setRestored(false);
+              setBatch([]); setNote(null); setTab("list");
             }}
             academies={academies} students={students} />}
         {tab === "form" && editing &&
           <EntryForm editing={editing} setEditing={setEditing} onSave={saveEntry}
             onToBatch={lessons.some(l => l.id === editing.id) ? null : formToBatch}
-            onNoteSnapshot={setNoteImage}
-            onCancel={() => { setEditing(null); setNoteImage(null); setTab("list"); }}
+            onNoteSnapshot={(src) => setNote(src ? { src, kind: "draw" } : null)}
+            note={note} padFlush={padFlush} restored={restored}
+            onCancel={() => {
+              const isNew = !lessons.some(l => l.id === editing.id);
+              if (isNew && (editing.content || editing.student || noteRef.current) &&
+                  !confirm("작성 중인 기록과 필기를 버릴까요?")) return;
+              clearDraft(); setRestored(false);
+              setEditing(null); setNote(null); setTab("list");
+            }}
             onImage={onImage} onDrawing={onDrawing} parsing={parsing} parseErr={parseErr}
             academies={academies} students={students} />}
         {tab === "settings" &&
@@ -1197,8 +1364,8 @@ function StudentDetail({ s, onBack, onEdit, onDelete }) {
 function BatchReview({ batch, setBatch, onSaveAll, onCancel, noteImage, academies, students }) {
   const [openId, setOpenId] = useState(null);
   const [noteSize, setNoteSize] = useState("normal"); // small | normal | large
-  const inp = "border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-amber-400";
-  const studentNames = [...new Set(students.map(s => s.student))];
+  const inp = "border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-amber-400";
+  const academyOpts = recentAcademies(students);
   const upd = (id, k, v) => setBatch(batch.map(b => b.id === id ? { ...b, [k]: v } : b));
   const updSkill = (id, k, v) => setBatch(batch.map(b => b.id === id ? { ...b, skills: { ...b.skills, [k]: Number(v) } } : b));
   const remove = (id) => setBatch(batch.filter(b => b.id !== id));
@@ -1209,7 +1376,7 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, noteImage, academie
   };
   const updAll = (k, v) => setBatch(batch.map(b => ({ ...b, [k]: v })));
   const addStudent = () => {
-    const n = { ...emptyEntry(), date: shared.date || new Date().toISOString().slice(0, 10), academy: shared.academy };
+    const n = { ...emptyEntry(), date: shared.date || todayLocal(), academy: shared.academy };
     setBatch([...batch, n]);
     setOpenId(n.id);
     setTimeout(() => {
@@ -1231,7 +1398,7 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, noteImage, academie
         <ChevronLeft size={16} /> 취소
       </button>
       {noteImage && (
-        <div className={card + " p-3 sticky top-[72px] z-10"}>
+        <div className={card + " p-3 sticky z-10"} style={{ top: "calc(env(safe-area-inset-top) + 72px)" }}>
           <div className="flex items-center gap-2 mb-2">
             <PenLine size={14} className="text-amber-600" />
             <span className="text-xs font-semibold text-slate-600 mr-auto">필기 원본 — 보면서 빠진 학생을 추가하세요</span>
@@ -1251,14 +1418,14 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, noteImage, academie
         <div className="font-semibold text-slate-800">단체 레슨 — {batch.length}명</div>
         <p className="text-sm text-slate-500 mt-1">날짜와 학원은 아래에서 한 번만 정하면 모두에게 적용됩니다. 인식되지 않은 학생은 맨 아래 "학생 추가"로 넣고, 각 학생을 확인·수정한 뒤 한 번에 저장하세요.</p>
         <div className="grid grid-cols-2 gap-2 mt-3">
-          <label className="block">
+          <label className="block min-w-0">
             <div className="text-xs font-medium text-slate-500 mb-1">날짜 (공통)</div>
-            <input type="date" className={inp + " w-full bg-white"} value={shared.date} onChange={e => updAll("date", e.target.value)} />
+            <input type="date" className={inp + " w-full"} value={shared.date} onChange={e => updAll("date", e.target.value)} />
           </label>
-          <label className="block">
+          <label className="block min-w-0">
             <div className="text-xs font-medium text-slate-500 mb-1">학원 (공통)</div>
-            <input className={inp + " w-full bg-white"} list="bacs" value={shared.academy} onChange={e => updAll("academy", e.target.value)} placeholder="학원" />
-            <datalist id="bacs">{academies.map(a => <option key={a} value={a} />)}</datalist>
+            <NamePicker className={inp + " w-full"} value={shared.academy} options={academyOpts}
+              onChange={v => updAll("academy", v)} placeholder="학원" newLabel="새 학원 직접 입력" />
           </label>
         </div>
       </div>
@@ -1267,9 +1434,12 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, noteImage, academie
         <div key={b.id} id={"batch-" + b.id} className={card + " p-4"}>
           <div className="flex items-center gap-2 mb-3">
             <span className="w-6 h-6 rounded-full bg-slate-900 text-white text-xs grid place-items-center shrink-0">{idx + 1}</span>
-            <input className={inp + " flex-1 font-medium"} list="bnames" value={b.student}
-              onChange={e => upd(b.id, "student", e.target.value)} placeholder="학생 이름" />
-            <datalist id="bnames">{studentNames.map(s => <option key={s} value={s} />)}</datalist>
+            <div className="flex-1 min-w-0">
+              <NamePicker className={inp + " w-full font-medium"} value={b.student}
+                // names already given to another student in this group are left out
+                options={namesAt(students, shared.academy).filter(n => n === b.student || !batch.some(o => o.id !== b.id && o.student === n))}
+                onChange={v => upd(b.id, "student", v)} placeholder="학생" newLabel="새 학생 직접 입력" />
+            </div>
             <button onClick={() => remove(b.id)} className="p-1.5 text-slate-400 hover:text-rose-600 shrink-0"><Trash2 size={16} /></button>
           </div>
           <div className="grid grid-cols-2 gap-2 mb-2">
@@ -1278,7 +1448,7 @@ function BatchReview({ batch, setBatch, onSaveAll, onCancel, noteImage, academie
             </select>
             <input type="number" className={inp} value={b.bpm} onChange={e => upd(b.id, "bpm", e.target.value)} placeholder="BPM" />
           </div>
-          <textarea className={inp + " w-full"} rows={2} value={b.content}
+          <textarea className={inp + " w-full"} rows={4} value={b.content}
             onChange={e => upd(b.id, "content", e.target.value)} placeholder="레슨 내용" />
           <PrevLessons compact entries={priorLessons(students, b.student, b.academy, b.id)} />
 
@@ -1333,6 +1503,71 @@ function priorLessons(students, name, academy, excludeId) {
   return pick ? pick.entries.filter(e => e.id !== excludeId).slice().reverse() : [];
 }
 
+// academies, most recently taught first
+function recentAcademies(students) {
+  const last = {};
+  students.forEach(s => {
+    if (!s.academy) return;
+    const d = s.entries[s.entries.length - 1]?.date || "";
+    if (!last[s.academy] || d > last[s.academy]) last[s.academy] = d;
+  });
+  return Object.keys(last).sort((a, b) => last[b].localeCompare(last[a]));
+}
+// student names taught at an academy (all when none is chosen), most recent first
+function namesAt(students, academy) {
+  const last = {};
+  students.filter(s => !academy || s.academy === academy).forEach(s => {
+    const d = s.entries[s.entries.length - 1]?.date || "";
+    if (!last[s.student] || d > last[s.student]) last[s.student] = d;
+  });
+  return Object.keys(last).sort((a, b) => last[b].localeCompare(last[a]));
+}
+
+// choose from a list (native picker on iPad) or type a new name
+function NamePicker({ value, onChange, options, placeholder, newLabel, className }) {
+  const [typing, setTyping] = useState(false);
+  const known = options.includes(value);
+  if (typing || options.length === 0 || (value && !known)) {
+    return (
+      <div className="flex gap-1.5 min-w-0">
+        <input className={className + " flex-1 min-w-0"} value={value} placeholder={placeholder}
+          autoFocus={typing && !value} onChange={e => onChange(e.target.value)} />
+        {options.length > 0 && (
+          <button type="button" onClick={() => { setTyping(false); if (!known) onChange(""); }}
+            className="text-xs px-2.5 rounded-lg border border-slate-300 text-slate-500 shrink-0 bg-white">목록</button>
+        )}
+      </div>
+    );
+  }
+  return (
+    <select className={className} value={known ? value : ""}
+      onChange={e => { if (e.target.value === "__new__") { setTyping(true); onChange(""); } else onChange(e.target.value); }}>
+      <option value="">{placeholder} 선택</option>
+      {options.map(o => <option key={o} value={o}>{o}</option>)}
+      <option value="__new__">＋ {newLabel}</option>
+    </select>
+  );
+}
+
+// a note picture saved with a lesson (kept on this device; restored from the Drive backup)
+function NoteView({ noteId, startOpen = false }) {
+  const [open, setOpen] = useState(startOpen);
+  const [src, setSrc] = useState(undefined);
+  useEffect(() => {
+    if (open && src === undefined) idbGet("notes", noteId).then(n => setSrc(n?.data || null));
+  }, [open, noteId]);
+  return (
+    <div className="mt-1">
+      <button type="button" onClick={() => setOpen(o => !o)} className="text-xs text-amber-700 hover:underline flex items-center gap-1">
+        <PenLine size={12} /> {open ? "필기 원본 접기" : "필기 원본 보기"}
+      </button>
+      {open && (src === undefined ? <div className="text-xs text-slate-400 mt-1">불러오는 중…</div>
+        : src ? <img src={src} alt="필기 원본" draggable={false} className="mt-1 w-full max-w-xl rounded-lg border border-slate-200 bg-white" />
+        : <div className="text-xs text-slate-400 mt-1">이 기기에는 필기 원본이 없습니다. 백업·복원에서 드라이브 백업을 복원하면 볼 수 있어요.</div>)}
+    </div>
+  );
+}
+
 function PrevLessons({ entries, compact = false }) {
   const [more, setMore] = useState(false);
   if (!entries.length) return null;
@@ -1343,6 +1578,7 @@ function PrevLessons({ entries, compact = false }) {
         <span className="font-medium text-slate-600">지난 레슨 {e.date.slice(5)}</span>
         {e.bpm ? ` · ♩=${e.bpm}` : ""} · {e.content || "-"}
         {e.homework && <span className="text-teal-700"> · 과제: {e.homework}</span>}
+        {e.noteId && <NoteView key={e.noteId} noteId={e.noteId} />}
       </div>
     );
   }
@@ -1359,6 +1595,7 @@ function PrevLessons({ entries, compact = false }) {
             <div className="text-sm text-slate-700">{e.content || "-"}</div>
             {e.homework && <div className="text-xs text-teal-700">과제 · {e.homework}</div>}
             {e.memo && <div className="text-xs text-slate-500">메모 · {e.memo}</div>}
+            {e.noteId && <NoteView key={e.noteId} noteId={e.noteId} />}
           </div>
         ))}
       </div>
@@ -1372,13 +1609,14 @@ function PrevLessons({ entries, compact = false }) {
 }
 
 /* ================= Entry form ================= */
-function EntryForm({ editing, setEditing, onSave, onCancel, onToBatch, onNoteSnapshot, onImage, onDrawing, parsing, parseErr, academies, students }) {
+function EntryForm({ editing, setEditing, onSave, onCancel, onToBatch, onNoteSnapshot, note, padFlush, onImage, onDrawing, parsing, parseErr, academies, students }) {
   const set = (k, v) => setEditing({ ...editing, [k]: v });
   const setSkill = (k, v) => setEditing({ ...editing, skills: { ...editing.skills, [k]: Number(v) } });
-  const inp = "w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-amber-400";
+  const inp = "w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-amber-400";
   const imgRef = useRef(null);
-  const [mode, setMode] = useState("photo"); // photo | draw
-  const studentNames = [...new Set(students.map(s => s.student))];
+  const [mode, setMode] = useState(note?.kind === "draw" ? "draw" : "photo"); // photo | draw
+  const academyOpts = recentAcademies(students);
+  const nameOpts = namesAt(students, editing.academy);
 
   return (
     <div className="max-w-2xl mx-auto space-y-5">
@@ -1416,9 +1654,14 @@ function EntryForm({ editing, setEditing, onSave, onCancel, onToBatch, onNoteSna
               onChange={e => { onImage(e.target.files[0]); e.target.value = ""; }} />
           </div>
         ) : (
-          <DrawPad onRead={onDrawing} onSnapshot={onNoteSnapshot} parsing={parsing} />
+          <DrawPad onRead={onDrawing} onSnapshot={onNoteSnapshot} parsing={parsing}
+            initialImage={note?.kind === "draw" ? note.src : null} flushRef={padFlush} />
+        )}
+        {mode === "photo" && note?.kind === "photo" && (
+          <img src={note.src} alt="노트 사진" draggable={false} className="mt-3 w-full max-h-80 object-contain rounded-lg border border-slate-200 bg-white" />
         )}
         {parseErr && <div className="text-xs text-rose-600 mt-2">{parseErr}</div>}
+        {editing.noteId && !note && <NoteView noteId={editing.noteId} />}
       </div>
 
       <div className={card + " p-5 space-y-4"}>
@@ -1430,21 +1673,25 @@ function EntryForm({ editing, setEditing, onSave, onCancel, onToBatch, onNoteSna
             </select>
           </Field>
           <Field label="학원">
-            <input className={inp} list="acs" value={editing.academy} onChange={e => set("academy", e.target.value)} placeholder="학원명" />
-            <datalist id="acs">{academies.map(a => <option key={a} value={a} />)}</datalist>
+            <NamePicker className={inp} value={editing.academy} options={academyOpts}
+              onChange={v => setEditing({ ...editing, academy: v,
+                // a student who never studied at the newly chosen academy is cleared
+                student: v && editing.student && !namesAt(students, v).includes(editing.student) &&
+                  namesAt(students, "").includes(editing.student) ? "" : editing.student })}
+              placeholder="학원" newLabel="새 학원 직접 입력" />
           </Field>
           <Field label="학생">
-            <input className={inp} list="sts" value={editing.student} onChange={e => set("student", e.target.value)} placeholder="이름" />
-            <datalist id="sts">{studentNames.map(s => <option key={s} value={s} />)}</datalist>
+            <NamePicker className={inp} value={editing.student} options={nameOpts}
+              onChange={v => set("student", v)} placeholder="학생" newLabel="새 학생 직접 입력" />
           </Field>
         </div>
         <PrevLessons entries={priorLessons(students, editing.student, editing.academy, editing.id)} />
         <Field label="레슨 내용">
-          <textarea className={inp} rows={3} value={editing.content} onChange={e => set("content", e.target.value)} placeholder="곡 / 패턴 / 루디먼트 등" />
+          <textarea className={inp} rows={6} value={editing.content} onChange={e => set("content", e.target.value)} placeholder="곡 / 패턴 / 루디먼트 등" />
         </Field>
         <div className="grid grid-cols-2 gap-3">
-          <Field label="다음 과제/목표"><textarea className={inp} rows={2} value={editing.homework} onChange={e => set("homework", e.target.value)} /></Field>
-          <Field label="메모/특이사항"><textarea className={inp} rows={2} value={editing.memo} onChange={e => set("memo", e.target.value)} /></Field>
+          <Field label="다음 과제/목표"><textarea className={inp} rows={3} value={editing.homework} onChange={e => set("homework", e.target.value)} /></Field>
+          <Field label="메모/특이사항"><textarea className={inp} rows={3} value={editing.memo} onChange={e => set("memo", e.target.value)} /></Field>
         </div>
         <Field label={`연습 템포 BPM ${editing.bpm ? "(♩=" + editing.bpm + ")" : ""}`}>
           <input type="number" className={inp} value={editing.bpm} onChange={e => set("bpm", e.target.value)} placeholder="예: 100" />
@@ -1504,10 +1751,27 @@ function exportPng(c, maxY) {
   return t.toDataURL("image/png");
 }
 
-// onSnapshot receives the handwriting when the pad goes away, so it can stay visible elsewhere
-function DrawPad({ onRead, onSnapshot, parsing }) {
+// onSnapshot receives the handwriting shortly after each stroke and when the pad goes away,
+// so it can be kept (draft, saved note) and stay visible elsewhere. initialImage puts a
+// kept drawing back on the pad; flushRef.current() hands over a pending snapshot at once.
+function DrawPad({ onRead, onSnapshot, parsing, initialImage, flushRef }) {
   const snapRef = useRef(onSnapshot);
   snapRef.current = onSnapshot;
+  const initialRef = useRef(initialImage);
+  const snapTimer = useRef(null);
+  const snapNow = () => {
+    clearTimeout(snapTimer.current); snapTimer.current = null;
+    if (cvs.current && dirtyRef.current && snapRef.current) snapRef.current(exportPng(cvs.current, maxYRef.current));
+  };
+  const scheduleSnap = () => {
+    clearTimeout(snapTimer.current);
+    snapTimer.current = setTimeout(snapNow, 1200);
+  };
+  useEffect(() => {
+    if (!flushRef) return;
+    flushRef.current = () => { if (snapTimer.current) snapNow(); };
+    return () => { flushRef.current = null; };
+  }, []);
   const cvs = useRef(null);
   const wrapRef = useRef(null);      // clip/pan container (both modes)
   const drawing = useRef(false);
@@ -1556,6 +1820,14 @@ function DrawPad({ onRead, onSnapshot, parsing }) {
     const ictx = c.getContext("2d");
     ictx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ictx.fillStyle = "#ffffff"; ictx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
+    if (initialRef.current) {
+      loadImg(initialRef.current).then(img => {
+        const h = Math.min(LOGICAL_H, img.height * (LOGICAL_W / img.width));
+        ictx.drawImage(img, 0, 0, LOGICAL_W, h);
+        maxYRef.current = Math.max(maxYRef.current, h - 60); // exportPng adds the margin back
+        markDirty();
+      }).catch(() => {});
+    }
 
     // fingers never draw (palm/finger marks); only Apple Pencil (or a mouse on desktop)
     const penId = { current: null };
@@ -1588,6 +1860,7 @@ function DrawPad({ onRead, onSnapshot, parsing }) {
       penId.current = null;
       drawing.current = false;
       try { c.releasePointerCapture(e.pointerId); } catch {}
+      if (dirtyRef.current) scheduleSnap();
     };
     c.addEventListener("pointerdown", down, { passive: false });
     c.addEventListener("pointermove", move, { passive: false });
@@ -1638,6 +1911,7 @@ function DrawPad({ onRead, onSnapshot, parsing }) {
       c.removeEventListener("touchmove", tMove);
       c.removeEventListener("touchend", tEnd);
       c.removeEventListener("touchcancel", tEnd);
+      clearTimeout(snapTimer.current);
       if (dirtyRef.current && snapRef.current) snapRef.current(exportPng(c, maxYRef.current));
     };
   }, []);
@@ -1654,6 +1928,8 @@ function DrawPad({ onRead, onSnapshot, parsing }) {
     const ctx = cvs.current.getContext("2d");
     ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
     dirtyRef.current = false; setDirty(false); maxYRef.current = 0;
+    clearTimeout(snapTimer.current); snapTimer.current = null;
+    snapRef.current?.(null);
   };
 
   // export cropped to the written area (blank bottom trimmed -> better AI reading)
@@ -1668,8 +1944,9 @@ function DrawPad({ onRead, onSnapshot, parsing }) {
   );
 
   return (
-    <div onContextMenu={e => e.preventDefault()} style={NOSEL}
-      className={full ? "fixed inset-0 z-50 bg-white flex flex-col p-3 gap-2" : ""}>
+    <div onContextMenu={e => e.preventDefault()}
+      className={full ? "fixed inset-0 z-50 bg-white flex flex-col p-3 gap-2" : ""}
+      style={full ? { ...NOSEL, paddingTop: "calc(env(safe-area-inset-top) + 12px)" } : NOSEL}>
       {!full && <div className="text-xs text-slate-500 mb-2">아래 칸에 애플펜슬로 쓰세요(손가락으로는 써지지 않아요). 두 손가락으로 위아래 스크롤. 레슨 중엔 "전체화면"으로 크게 쓰는 걸 권합니다.</div>}
       <div className="flex gap-2 items-center flex-wrap">
         {toolBtn("pen", <PenLine size={14} />, "펜")}
@@ -1709,7 +1986,7 @@ function DrawPad({ onRead, onSnapshot, parsing }) {
 
 function Field({ label, children }) {
   return (
-    <label className="block">
+    <label className="block min-w-0">
       <div className="text-xs font-medium text-slate-500 mb-1">{label}</div>
       {children}
     </label>
