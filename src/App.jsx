@@ -192,6 +192,8 @@ async function callAnthropic(messages, maxTokens) {
   }
   const data = await resp.json();
   recordUsage(data.usage);
+  // the model's own thinking also counts toward max_tokens: a cut-off answer is not valid JSON
+  if (data.stop_reason === "max_tokens") throw aiError("TRUNCATED");
   return data;
 }
 
@@ -214,6 +216,7 @@ function aiErrorText(e, what = "AI 기능") {
     BUSY: "AI 서버가 지금 혼잡합니다. 잠시 뒤 다시 눌러 주세요.",
     SERVER: "AI 서버에 일시적인 문제가 있습니다. 잠시 뒤 다시 눌러 주세요.",
     TOO_LARGE: "보낸 이미지가 너무 큽니다. 필기를 나눠서(다음 학생) 읽거나 사진을 작게 찍어 주세요.",
+    TRUNCATED: "AI의 답이 너무 길어 중간에 끊겼습니다. 다시 눌러 주세요. 계속되면 필기를 '다음 학생'으로 나눠 읽어 주세요.",
     PARSE: what + "의 결과를 정리하지 못했습니다(글씨를 알아보기 어려웠을 수 있어요). 다시 눌러 보거나 더 또렷하게 써 주세요.",
   }[c];
   return m || `${what}에 실패했습니다.${e?.detail ? " (" + e.detail.slice(0, 120) + ")" : ""} 잠시 뒤 다시 시도하세요.`;
@@ -302,9 +305,24 @@ function mergeCorrections(incoming) {
   return added;
 }
 
+// skill scores made elsewhere (another device, or the PC) are taken over for lessons this
+// device already has; only the scores move, never what the lesson says
+function mergeScores(local, incoming) {
+  const byId = new Map(incoming.filter(a => a && a.id && a.skillsBy === "ai" && a.ai).map(a => [a.id, a]));
+  let n = 0;
+  const next = local.map(l => {
+    const r = byId.get(l.id);
+    if (!r || l.skillsPending || (l.ai?.at && l.ai.at >= (r.ai.at || ""))) return l;
+    n++;
+    return { ...l, skills: r.skills, skillsBy: "ai", ai: r.ai };
+  });
+  return { next, n };
+}
+
 function restoreMessage(r) {
   const parts = [];
   if (r.lessons) parts.push(`기록 ${r.lessons}개`);
+  if (r.scores) parts.push(`실력 지표 ${r.scores}개`);
   if (r.corrections) parts.push(`필기 인식 수정 ${r.corrections}개`);
   return parts.length ? `${parts.join(", ")}를 복원했습니다.` : "새로 추가된 기록이 없습니다 (이미 있는 기록).";
 }
@@ -443,7 +461,7 @@ ${lines}
 
 JSON 배열만 출력하세요(설명·마크다운 금지). "[평가]" 레슨마다 객체 하나:
 {"id": "...", "skills": {"리듬":n,"테크닉":n,"독보":n,"표현":n,"완성도":n}, "wrist": 숫자 또는 null, "songs": [...], "reason": "..."}`;
-  const data = await callAnthropic([{ role: "user", content: prompt }], Math.min(16000, 600 + 260 * want.size));
+  const data = await callAnthropic([{ role: "user", content: prompt }], 16000);
   const text = data.content.filter(c => c.type === "text").map(c => c.text).join("\n")
     .replace(/```json/g, "").replace(/```/g, "").trim();
   let arr;
@@ -496,7 +514,7 @@ async function parseImage(src, hints, single = false) {
 중요: 이 기록은 다음 레슨 때 무엇을 했는지 정확히 다시 보기 위한 것입니다. 요약하거나 줄이지 마세요. 노트에 적힌 곡명, 섹션(Intro/Verse/Chorus 등), 마디 번호, 템포와 템포 변화(예: 90→100), 교재 이름·페이지·패턴 번호, 연습 방법, 지적·교정한 점, 화살표나 괄호로 적은 보충 설명까지 모두 옮겨 적으세요. 항목이 여러 개면 " / "로 구분하고, 노트의 순서를 지키세요. 읽기 어려운 글자는 문맥상 가장 그럴듯한 단어로 쓰되 없는 내용을 지어내지 마세요.
 여러 학생이 같은 학원/날짜를 공유하면 각 객체에 같은 값을 넣으세요.${hintsText(hints)}` },
     ],
-  }], 4000);
+  }], 12000);
   const text = data.content.filter(c => c.type === "text").map(c => c.text).join("\n")
     .replace(/```json/g, "").replace(/```/g, "").trim();
   let parsed;
@@ -721,8 +739,8 @@ export default function App() {
       // whole history when re-scoring; otherwise the recent lessons around the new ones
       const first = hist.findIndex(h => tids.includes(h.id));
       const ctx = ids ? hist : hist.slice(Math.max(0, first - 8));
-      for (let i = 0; i < tids.length; i += 25) {
-        const part = tids.slice(i, i + 25);
+      for (let i = 0; i < tids.length; i += 10) {
+        const part = tids.slice(i, i + 10);
         try {
           const res = await assessLessons(ctx, part);
           const byId = Object.fromEntries(res.map(r => [r.id, r]));
@@ -1000,10 +1018,27 @@ export default function App() {
         .forEach(n => idbPut("notes", n.noteId, { id: n.noteId, data: n.data, at: n.at || "" }));
       const ids = new Set(lessons.map(l => l.id));
       const add = arr.filter(a => a && a.id && !isMetaEntry(a) && !ids.has(a.id));
-      if (add.length) commit([...lessons, ...add]);
+      const { next: scored, n: scores } = mergeScores(lessons, arr);
+      if (add.length || scores) commit([...scored, ...add]);
       else if (corrections) scheduleDrive(lessons);
-      return { lessons: add.length, corrections };
+      return { lessons: add.length, corrections, scores };
     } catch { return -1; }
+  };
+  // scores made on the PC are put into the Drive backup; take them over here
+  const pullScoresFromDrive = async () => {
+    const { url, key } = getDriveConfig();
+    if (!url || !key) return "구글 드라이브 자동 백업이 연결되어 있지 않습니다.";
+    if (!navigator.onLine) return aiErrorText(aiError("OFFLINE"));
+    try {
+      const resp = await fetch(`${url}${url.includes("?") ? "&" : "?"}key=${encodeURIComponent(key)}`);
+      const data = await resp.json();
+      if (data && data.ok === false) return `드라이브 응답 오류: ${data.error}`;
+      const arr = Array.isArray(data) ? data : data?.lessons;
+      if (!Array.isArray(arr)) return "드라이브 백업을 읽지 못했습니다.";
+      const { next, n } = mergeScores(lessonsRef.current, arr);
+      if (n) commit(next);
+      return n ? `${n}개 레슨의 실력 지표와 템포 정리를 가져왔습니다.` : "가져올 새 실력 지표가 없습니다(이미 최신입니다).";
+    } catch { return "드라이브에 연결하지 못했습니다. 인터넷을 확인하고 다시 눌러 주세요."; }
   };
   const importFile = (file) => {
     const r = new FileReader();
@@ -1152,6 +1187,7 @@ export default function App() {
           <SettingsPage onBack={() => setTab("dashboard")}
             lessons={lessons} driveLast={driveLast} onDriveBackup={backupToDrive}
             correctionCount={correctionCount}
+            onPullScores={pullScoresFromDrive}
             onReassessAll={(prog) => runAssess(lessonsRef.current, new Set(lessonsRef.current.map(l => l.id)), prog)}
             onResetCorrections={() => { lsSet(CORRECTIONS_STORAGE, ""); setCorrectionCount(0); scheduleDrive(lessons); }} />}
         {tab === "data" &&
@@ -2739,8 +2775,10 @@ function UsageCard() {
 }
 
 /* ================= Settings (API key) ================= */
-function SettingsPage({ onBack, lessons, driveLast, onDriveBackup, correctionCount, onResetCorrections, onReassessAll }) {
+function SettingsPage({ onBack, lessons, driveLast, onDriveBackup, correctionCount, onResetCorrections, onReassessAll, onPullScores }) {
   const [rescore, setRescore] = useState("");
+  const [pullMsg, setPullMsg] = useState("");
+  const pull = async () => { setPullMsg("가져오는 중…"); setPullMsg(await onPullScores()); };
   const notAi = lessons.filter(l => l.student && l.skillsBy !== "ai").length;
   const doRescore = async () => {
     if (!getApiKey()) { alert("먼저 위에 API 키를 저장하세요."); return; }
@@ -2834,6 +2872,14 @@ function SettingsPage({ onBack, lessons, driveLast, onDriveBackup, correctionCou
           {rescore.endsWith("…") ? <Loader2 size={15} className="animate-spin" /> : <Sparkles size={15} />} 전체 다시 매기기
         </button>
         {rescore && <div className="text-xs text-slate-500">{rescore}</div>}
+        <div className="border-t border-slate-100 pt-3">
+          <p className="text-xs text-slate-500 mb-2">PC에서 매긴 실력 지표를 드라이브 백업에 넣어 두었다면, 아래 버튼으로 이 기기에 가져옵니다(크레딧이 들지 않고, 레슨 내용은 바뀌지 않습니다).</p>
+          <button onClick={pull} disabled={pullMsg === "가져오는 중…"}
+            className="px-4 py-2 rounded-lg border border-slate-300 text-sm font-medium flex items-center gap-1.5 disabled:opacity-50">
+            {pullMsg === "가져오는 중…" ? <Loader2 size={15} className="animate-spin" /> : <CloudUpload size={15} className="rotate-180" />} 드라이브에서 실력 지표 가져오기
+          </button>
+          {pullMsg && pullMsg !== "가져오는 중…" && <div className="text-xs text-slate-600 mt-1.5">{pullMsg}</div>}
+        </div>
       </div>
       <div className={card + " p-6 space-y-3"}>
         <div>
